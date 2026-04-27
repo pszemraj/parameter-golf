@@ -275,6 +275,7 @@ bash scripts/run_5090_trigram_aligned_geometry_screen.sh \
   --geometry-train-label preflight_seq2048_bptt2_k7_h100 \
   --preflight-only \
   --preflight-trainable-payload-bytes 1267367 \
+  --rebuild-shared \
   --full-val-final \
   --count-workers 4
 ```
@@ -305,6 +306,51 @@ bash scripts/run_5090_trigram_aligned_geometry_screen.sh \
   --preflight-trainable-payload-bytes 1267367 \
   --full-val-final \
   --count-workers 4
+```
+
+Audit the single-H100 result mechanically:
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+paths = sorted(Path("experiments/5090_architecture").glob(
+    "blocks0_d128_l5_i512_trigram_seed1337_h100_seq2048_bptt2_k7/*/run_results.json"
+))
+if not paths:
+    raise SystemExit("No H100 K7 seed-1337 run_results.json found")
+
+path = paths[-1]
+r = json.loads(path.read_text())
+print("run_results", path)
+for key in [
+    "completed",
+    "completion_reason",
+    "final_step",
+    "last_val_bpb",
+    "last_eval_tokens",
+    "last_eval_coverage_denominator_tokens",
+    "last_eval_full_coverage",
+    "exact_val_bpb",
+    "validation_source",
+    "artifact_estimate_bytes",
+    "artifact_status",
+    "steady_state_tokens_per_sec",
+    "elapsed_sec",
+]:
+    print(f"{key}: {r.get(key)}")
+
+assert r["completed"] is True
+assert int(r["final_step"]) == 8192
+assert r["exact_val_bpb"] is True
+assert r["validation_source"] == "explicit_val_shard"
+assert r["last_eval_full_coverage"] is True
+assert int(r["last_eval_tokens"]) == int(r["last_eval_coverage_denominator_tokens"])
+assert int(r["artifact_estimate_bytes"]) < 16_000_000
+assert r["artifact_status"] in {"LEFT_ON_TABLE", "UNDER_LIMIT", "EXACT_LIMIT"}
+print("bpb_delta_vs_5090_seed1337", float(r["last_val_bpb"]) - 1.9499987725118724)
+PY
 ```
 
 The H100 portability gate is:
@@ -384,6 +430,9 @@ done
 
 wait
 ```
+
+The aligned launcher is single-process per seed. Do not run it under `torchrun`;
+use separate `CUDA_VISIBLE_DEVICES` assignments for parallel independent seeds.
 
 Summarize H100 rows from local artifacts, not screenshots:
 
