@@ -34,6 +34,7 @@ Completed full-validation reads:
 | K4 `seq2048` BPTT2 | `1.9722313128` | `1,177,934` | `11,405,945` | small BPTT2 gain |
 | K6 `seq2048` BPTT2 | `1.9572908661` | `1,169,965` | `13,798,090` | prior finalist |
 | K7 `seq2048` BPTT2 | `1.9499987725` | `1,176,814` | `14,916,615` | current leader |
+| K7 `seq4096` BPTT1 | `1.9505157936` | `1,174,896` | `14,968,343` | rejected follow-up |
 | K6 `seq4096` probe | `2.0023792949` | `1,177,137` | `13,766,373` | 512M context signal |
 
 K7 beats K6 `seq2048` BPTT2 by about `0.0073` BPB at seed `1337`, and the
@@ -48,7 +49,9 @@ not be discarded: at about 512M processed tokens, the K6 `seq4096` full-val
 point was `2.0023792949` BPB, while the K7 `seq2048` same-budget sampled point
 was `2.0194864599` BPB. The adaptive planner now audits these matched-token
 curve points from `metrics.jsonl`; this promotes one K7 `seq4096`, BPTT1, 1B
-follow-up before treating H100 portability as the next architecture-free step.
+follow-up. That follow-up completed at `1.9505157936` BPB on seed `1337`, which
+does not beat the K7 `seq2048` seed-`1337` row (`1.9499987725`) and adds artifact
+bytes. Treat K7 `seq2048` BPTT2 as the H100 target unless new evidence beats it.
 
 Completed finalist stability rows:
 
@@ -120,12 +123,13 @@ without `--finalist-stability-check` returns `blocked`.
 
 ## Active Commands
 
-The local adaptive closeout path completed and promoted K7 at `seq2048`, then
-the matched-token curve audit flagged `seq4096` as a required follow-up. Keep
-using adaptive planner logic for these decisions; do not add ad hoc wrappers or
-manual W&B-only decisions.
+The local adaptive closeout path completed and promoted K7 at `seq2048`; the
+matched-token curve audit then flagged `seq4096` as a required follow-up. That
+follow-up completed and did not beat K7 `seq2048`. Keep using adaptive planner
+logic for these decisions; do not add ad hoc wrappers or manual W&B-only
+decisions.
 
-The next local command to inspect is the Python planner stage:
+The Python planner stage now reports the follow-up as complete:
 
 ```bash
 conda run -s --name train python tools/plan_5090_adaptive_closeout.py \
@@ -140,9 +144,8 @@ conda run -s --name train python tools/plan_5090_adaptive_closeout.py \
   --emit markdown
 ```
 
-If it emits `commands`, run the planned K7 `seq4096` follow-up and interpret its
-full-val result before moving the architecture claim to H100. If the follow-up
-does not beat K7 `seq2048` at 1B tokens, keep K7 `seq2048` as the H100 target.
+The next evidence step is H100 portability for the K7 `seq2048` BPTT2 finalist,
+not further local context-length search.
 
 The root `train_gpt.py` entrypoint now defaults to this K7 finalist for fresh
 builds. It is the timed final-training path, with `MAX_WALLCLOCK_SECONDS=570`
