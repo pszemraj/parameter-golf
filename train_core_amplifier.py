@@ -29,7 +29,9 @@ from typing import Any, Optional, TypeVar
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel
 from torch.optim import AdamW
 
 from core_amplifier_lm import (
@@ -109,6 +111,18 @@ class ExactBpbTargetValidation:
     zero_byte_target_ids: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class DistributedContext:
+    """Resolved torch.distributed launch metadata."""
+
+    enabled: bool
+    rank: int
+    local_rank: int
+    world_size: int
+    is_primary: bool
+    backend: str
+
+
 def seed_everything(seed: int) -> None:
     """Seed Python, NumPy, and Torch RNGs.
 
@@ -122,12 +136,124 @@ def seed_everything(seed: int) -> None:
 
 
 def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
-    """Unwrap a compiled model if needed.
+    """Unwrap a compiled or distributed model if needed.
 
     :param torch.nn.Module model: Model to unwrap.
-    :return torch.nn.Module: The original module when wrapped by ``torch.compile``.
+    :return torch.nn.Module: The original module when wrapped.
     """
+    if isinstance(model, DistributedDataParallel):
+        model = model.module
     return model._orig_mod if hasattr(model, "_orig_mod") else model
+
+
+def distributed_context_from_env() -> DistributedContext:
+    """Return torchrun metadata from environment variables.
+
+    :return DistributedContext: Parsed distributed launch context.
+    """
+    world_size = int(os.environ.get("WORLD_SIZE", "1") or "1")
+    rank = int(os.environ.get("RANK", "0") or "0")
+    cuda_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    local_rank_default = rank % max(1, cuda_count)
+    local_rank = int(os.environ.get("LOCAL_RANK", str(local_rank_default)) or "0")
+    enabled = world_size > 1
+    backend = "nccl" if torch.cuda.is_available() else "gloo"
+    return DistributedContext(
+        enabled=enabled,
+        rank=rank,
+        local_rank=local_rank,
+        world_size=world_size,
+        is_primary=(rank == 0),
+        backend=backend,
+    )
+
+
+def distributed_force_device(force: Optional[str], context: DistributedContext) -> Optional[str]:
+    """Resolve a per-rank CUDA device for distributed launches.
+
+    :param Optional[str] force: Explicit device requested by the caller.
+    :param DistributedContext context: Distributed launch context.
+    :return Optional[str]: Device string to pass into device selection.
+    """
+    if force is not None:
+        return force
+    if context.enabled and torch.cuda.is_available():
+        return f"cuda:{context.local_rank}"
+    return None
+
+
+def initialize_distributed(context: DistributedContext, device: torch.device) -> None:
+    """Initialize torch.distributed when launched by torchrun.
+
+    :param DistributedContext context: Distributed launch context.
+    :param torch.device device: Runtime device for this rank.
+    :raises SystemExit: If a multi-rank launch cannot be initialized safely.
+    """
+    if not context.enabled:
+        return
+    if not dist.is_available():
+        raise SystemExit("WORLD_SIZE>1 but torch.distributed is not available")
+    if device.type != "cuda":
+        raise SystemExit("Core/Amplifier distributed training requires CUDA devices")
+    if context.local_rank >= torch.cuda.device_count():
+        raise SystemExit(
+            f"LOCAL_RANK={context.local_rank} but only {torch.cuda.device_count()} CUDA devices "
+            "are visible"
+        )
+    torch.cuda.set_device(context.local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group(backend=context.backend, init_method="env://")
+
+
+def finalize_distributed(context: DistributedContext) -> None:
+    """Destroy the process group when this process initialized it.
+
+    :param DistributedContext context: Distributed launch context.
+    """
+    if context.enabled and dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def broadcast_primary_bool(
+    value: bool, *, context: DistributedContext, device: torch.device
+) -> bool:
+    """Broadcast a rank-0 boolean decision to every rank.
+
+    :param bool value: Rank-local boolean.
+    :param DistributedContext context: Distributed launch context.
+    :param torch.device device: Runtime device.
+    :return bool: Rank-0 value on all ranks.
+    """
+    if not context.enabled:
+        return value
+    tensor_device = device if device.type == "cuda" else torch.device("cpu")
+    payload = torch.tensor([1 if value else 0], dtype=torch.int32, device=tensor_device)
+    dist.broadcast(payload, src=0)
+    return bool(int(payload.item()))
+
+
+def should_stop_for_wallclock(
+    *,
+    elapsed_sec: float,
+    max_wallclock_seconds: float,
+    warmdown_seconds: float,
+    estimated_next_step_seconds: Optional[float],
+) -> bool:
+    """Return whether a time-capped run should stop before the next step.
+
+    :param float elapsed_sec: Elapsed training wallclock including resumed time.
+    :param float max_wallclock_seconds: External wallclock budget. ``0`` disables
+        the guard.
+    :param float warmdown_seconds: Reserved time for final artifact writing.
+    :param Optional[float] estimated_next_step_seconds: Last observed training
+        step duration, used to avoid starting a step that is likely to overrun.
+    :return bool: Whether training should finalize now.
+    """
+    if max_wallclock_seconds <= 0:
+        return False
+    step_estimate = max(0.0, float(estimated_next_step_seconds or 0.0))
+    stop_at = max(0.0, float(max_wallclock_seconds) - max(0.0, warmdown_seconds) - step_estimate)
+    return float(elapsed_sec) >= stop_at
 
 
 def load_tokens(
@@ -1649,6 +1775,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--force-device", type=str, default=None)
+    parser.add_argument(
+        "--max-wallclock-seconds",
+        type=float,
+        default=0.0,
+        help="Stop before this wallclock budget and write final artifacts. 0 disables.",
+    )
+    parser.add_argument(
+        "--wallclock-warmdown-seconds",
+        type=float,
+        default=30.0,
+        help="Seconds reserved for final checkpoint and payload export when wallclock-capped.",
+    )
     parser.add_argument("--no-mmap", action="store_true")
     parser.add_argument("--mmap-cache-dir", type=str, default=None)
     parser.add_argument("--no-autocast", action="store_true")
@@ -1837,6 +1975,8 @@ def build_resolved_config_payload(
     log_every: int,
     log_state_every: int,
     save_every: int,
+    max_wallclock_seconds: float,
+    wallclock_warmdown_seconds: float,
     device: torch.device,
     device_type: str,
     default_amp_dtype: torch.dtype,
@@ -1879,6 +2019,7 @@ def build_resolved_config_payload(
     tokenizer_sha256: Optional[str],
     byte_count_lut: Optional[torch.Tensor],
     exact_bpb_target_validation: Optional[ExactBpbTargetValidation],
+    distributed: DistributedContext,
 ) -> dict[str, Any]:
     """Build the resolved run snapshot.
 
@@ -1917,6 +2058,8 @@ def build_resolved_config_payload(
     :param int log_every: Log cadence.
     :param int log_state_every: State log cadence.
     :param int save_every: Save cadence.
+    :param float max_wallclock_seconds: Optional wallclock budget.
+    :param float wallclock_warmdown_seconds: Finalization time reservation.
     :param torch.device device: Runtime device.
     :param str device_type: Runtime device type.
     :param torch.dtype default_amp_dtype: Default AMP dtype.
@@ -1962,11 +2105,13 @@ def build_resolved_config_payload(
     :param Optional[torch.Tensor] byte_count_lut: Byte-count LUT.
     :param Optional[ExactBpbTargetValidation] exact_bpb_target_validation:
         Exact-BPB target accounting.
+    :param DistributedContext distributed: Distributed launch context.
     :return dict[str, Any]: Resolved configuration payload.
     """
     spec_bytes, gzip_spec_bytes = spec_size_bytes(cfg.spec_path)
     local_step_tokens = int(batch_size * seq_len * bptt_chunks)
-    effective_step_tokens = int(local_step_tokens * grad_accum)
+    local_effective_step_tokens = int(local_step_tokens * grad_accum)
+    effective_step_tokens = int(local_effective_step_tokens * max(1, distributed.world_size))
     planned_train_tokens = int(effective_step_tokens * num_steps)
     run_name = cfg.meta.get("run_name", model_dir.name)
     phase = cfg.meta.get("phase")
@@ -2020,6 +2165,7 @@ def build_resolved_config_payload(
             "batch_size": int(batch_size),
             "grad_accum": int(grad_accum),
             "local_step_tokens": local_step_tokens,
+            "local_effective_step_tokens": local_effective_step_tokens,
             "effective_step_tokens": effective_step_tokens,
             "carry_chunks": int(carry_chunks),
             "bptt_chunks": int(bptt_chunks),
@@ -2042,6 +2188,8 @@ def build_resolved_config_payload(
             "log_every": int(log_every),
             "log_state_every": int(log_state_every),
             "save_every": int(save_every),
+            "max_wallclock_seconds": float(max_wallclock_seconds),
+            "wallclock_warmdown_seconds": float(wallclock_warmdown_seconds),
         },
         "data": {
             "source": str(data_source),
@@ -2105,6 +2253,14 @@ def build_resolved_config_payload(
                 "watch": wandb_watch,
                 "watch_log_freq": int(wandb_watch_log_freq),
                 "mode": wandb_mode,
+            },
+            "distributed": {
+                "enabled": bool(distributed.enabled),
+                "rank": int(distributed.rank),
+                "local_rank": int(distributed.local_rank),
+                "world_size": int(distributed.world_size),
+                "is_primary": bool(distributed.is_primary),
+                "backend": distributed.backend,
             },
         },
         "tokenizer_path": None if tok_path is None else str(tok_path),
@@ -2191,6 +2347,7 @@ def main() -> None:
     """Run core/amplifier training from the CLI."""
     args = parse_args()
     repo_root = Path(__file__).resolve().parent
+    distributed = distributed_context_from_env()
 
     from core_amplifier_lm import AmplifierSpec, CoreAmplifierLM, ModelConfig
     from core_amplifier_lm.config import DEFAULTS, trigram_memory_config_value
@@ -2268,6 +2425,8 @@ def main() -> None:
     )
     save_every = _resolve(args.save_every, t.get("save_every"), 1000)
     log_every = _resolve(args.log_every, t.get("log_every"), 20)
+    max_wallclock_seconds = max(0.0, float(args.max_wallclock_seconds))
+    wallclock_warmdown_seconds = max(0.0, float(args.wallclock_warmdown_seconds))
 
     # Controller architecture. core_dim/branch_lags/num_blocks are spec-bound;
     # these knobs only change the tiny trainable recurrent steering policy.
@@ -2356,7 +2515,8 @@ def main() -> None:
     )
     run_name = str(cfg.meta.get("run_name", model_dir.name))
     phase = cfg.meta.get("phase")
-    wandb_enabled = bool(args.wandb)
+    wandb_requested = bool(args.wandb)
+    wandb_enabled = wandb_requested and distributed.is_primary
     wandb_project = args.wandb_project or os.environ.get("WANDB_PROJECT") or "pg-core-amp"
     wandb_entity = args.wandb_entity or os.environ.get("WANDB_ENTITY")
     wandb_group = args.wandb_group or phase
@@ -2389,6 +2549,11 @@ def main() -> None:
         f"  batch_size={batch_size} seq_len={seq_len} steps={num_steps} lr={learning_rate} "
         f"warmup={warmup_steps} hold={lr_hold_steps} min_lr={min_lr}"
     )
+    if max_wallclock_seconds > 0:
+        print(
+            f"  max_wallclock_seconds={max_wallclock_seconds:g} "
+            f"wallclock_warmdown_seconds={wallclock_warmdown_seconds:g}"
+        )
     print(
         f"  controller: type={core_type} layers={core_layers} expansion={core_expansion} "
         f"residual_core={residual_core} branch_temporal_mode={branch_temporal_mode} "
@@ -2402,6 +2567,11 @@ def main() -> None:
         f"bptt_chunks={bptt_chunks} carry_chunks={carry_chunks} "
         f"grad_ckpt={gradient_checkpointing}"
     )
+    if distributed.enabled:
+        print(
+            f"  distributed: backend={distributed.backend} rank={distributed.rank} "
+            f"local_rank={distributed.local_rank} world_size={distributed.world_size}"
+        )
     if wandb_enabled:
         print(
             f"  wandb: project={wandb_project} group={wandb_group or '-'} "
@@ -2411,7 +2581,11 @@ def main() -> None:
     seed_everything(args.seed)
     torch.set_float32_matmul_precision("high")
 
-    device, device_type, default_amp_dtype = get_device(force=args.force_device)
+    force_device = distributed_force_device(args.force_device, distributed)
+    if distributed.enabled and torch.cuda.is_available():
+        torch.cuda.set_device(distributed.local_rank)
+    device, device_type, default_amp_dtype = get_device(force=force_device)
+    initialize_distributed(distributed, device)
     runtime_amp_dtype = resolve_runtime_amplifier_dtype(
         amplifier_dtype_str,
         device_type=device_type,
@@ -2455,7 +2629,7 @@ def main() -> None:
         )
         val_tokens = torch.from_numpy(np.asarray(val_tokens_np))
         cpu_generator = torch.Generator(device="cpu")
-        cpu_generator.manual_seed(args.seed + 1)
+        cpu_generator.manual_seed(args.seed + 1 + distributed.rank * 100_003)
         train_batcher = DirectoryRandomStreamBatcher(
             train_arrays,
             seq_len=seq_len,
@@ -2552,6 +2726,14 @@ def main() -> None:
     ).to(device)
     model.prepare_runtime_buffers(device=device, amplifier_dtype=runtime_amp_dtype)
     core_model = model
+    if distributed.enabled:
+        model = DistributedDataParallel(
+            core_model,
+            device_ids=[distributed.local_rank],
+            output_device=distributed.local_rank,
+            broadcast_buffers=False,
+            find_unused_parameters=False,
+        )
     base_path_model: torch.nn.Module = BasePathLookup(core_model)
 
     optimizer = build_optimizer(
@@ -2574,6 +2756,9 @@ def main() -> None:
     compile_trigger_step: Optional[int] = None
     compile_duration_sec = 0.0
     compile_requested = bool(args.compile)
+    if distributed.enabled and compile_requested:
+        finalize_distributed(distributed)
+        raise SystemExit("torch.compile is not enabled for Core/Amplifier distributed training")
     compile_after = max(0, int(args.compile_after))
     compile_mode = None if args.compile_mode in (None, "default") else args.compile_mode
     compile_base_path = bool(args.compile_base_path or (compile_requested and hard_loss_gamma > 0))
@@ -2696,6 +2881,8 @@ def main() -> None:
         log_every=log_every,
         log_state_every=log_state_every,
         save_every=save_every,
+        max_wallclock_seconds=max_wallclock_seconds,
+        wallclock_warmdown_seconds=wallclock_warmdown_seconds,
         device=device,
         device_type=device_type,
         default_amp_dtype=default_amp_dtype,
@@ -2738,8 +2925,8 @@ def main() -> None:
         tokenizer_sha256=tokenizer_sha256,
         byte_count_lut=byte_count_lut,
         exact_bpb_target_validation=exact_bpb_target_validation,
+        distributed=distributed,
     )
-    write_json(resolved_config_path, resolved_config)
     run_metadata = build_run_metadata(
         repo_root=repo_root,
         args=args,
@@ -2747,7 +2934,9 @@ def main() -> None:
         resolved_config=resolved_config,
         device=device,
     )
-    write_json(run_metadata_path, run_metadata)
+    if distributed.is_primary:
+        write_json(resolved_config_path, resolved_config)
+        write_json(run_metadata_path, run_metadata)
 
     wandb_run = None
     if wandb_enabled:
@@ -2787,7 +2976,7 @@ def main() -> None:
         assert train_tokens is not None
         gen_device = train_tokens.device if train_tokens.device.type == "cuda" else "cpu"
         generator = torch.Generator(device=gen_device)
-        generator.manual_seed(args.seed + 1)
+        generator.manual_seed(args.seed + 1 + distributed.rank * 100_003)
         train_batcher = RandomStreamBatcher(
             train_tokens,
             seq_len=seq_len,
@@ -2822,8 +3011,28 @@ def main() -> None:
     train_state: Optional[Any] = None
     model.train()
     use_lr_schedule = lr_schedule == "cosine"
+    last_step_wallclock_sec: Optional[float] = None
+    completion_reason = "planned_steps"
+    wallclock_stop_requested = False
 
     while step < num_steps:
+        elapsed_for_budget = prior_elapsed_sec + (time.time() - start_time)
+        rank0_should_stop = distributed.is_primary and should_stop_for_wallclock(
+            elapsed_sec=elapsed_for_budget,
+            max_wallclock_seconds=max_wallclock_seconds,
+            warmdown_seconds=wallclock_warmdown_seconds,
+            estimated_next_step_seconds=last_step_wallclock_sec,
+        )
+        if broadcast_primary_bool(rank0_should_stop, context=distributed, device=device):
+            completion_reason = "max_wallclock_seconds"
+            wallclock_stop_requested = True
+            if distributed.is_primary:
+                print(
+                    "Wallclock budget reached before next optimizer step; "
+                    f"finalizing at step {step} after {elapsed_for_budget:.1f}s"
+                )
+            break
+
         if compile_requested and not compiled_models and step >= compile_after:
             _compile_models(step)
             maybe_attach_wandb_watch()
@@ -2841,8 +3050,8 @@ def main() -> None:
 
         step_started = time.time()
         optimizer.zero_grad(set_to_none=True)
-        log_due = step % max(1, log_every) == 0
-        eval_due = val_every > 0 and step > 0 and step % val_every == 0
+        log_due = distributed.is_primary and step % max(1, log_every) == 0
+        eval_due = distributed.is_primary and val_every > 0 and step > 0 and step % val_every == 0
         collect_step_scalars = log_due or eval_due
         total_raw_loss_sum_t: Optional[torch.Tensor] = None
         total_raw_loss_sum = float("nan")
@@ -2905,12 +3114,15 @@ def main() -> None:
             loss_accum = window_loss if loss_accum is None else loss_accum + window_loss
 
         assert loss_accum is not None
+        if distributed.enabled:
+            seen_train_tokens += total_tokens * (distributed.world_size - 1)
         loss = loss_accum / max(1, total_tokens)
         loss.backward()
         if grad_clip is not None and grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(core_model.parameters(), grad_clip)
         optimizer.step()
         step_elapsed = time.time() - step_started
+        last_step_wallclock_sec = float(step_elapsed)
 
         if collect_step_scalars:
             assert total_raw_loss_sum_t is not None
@@ -2993,7 +3205,7 @@ def main() -> None:
 
         if eval_due:
             eval_result = evaluate(
-                model,
+                core_model,
                 val_tokens,
                 seq_len=seq_len,
                 batch_size=batch_size,
@@ -3035,7 +3247,12 @@ def main() -> None:
             model.train()
 
         completed_steps = step + 1
-        if save_every > 0 and completed_steps > 0 and completed_steps % save_every == 0:
+        if (
+            distributed.is_primary
+            and save_every > 0
+            and completed_steps > 0
+            and completed_steps % save_every == 0
+        ):
             ckpt_path = model_dir / f"checkpoint_{completed_steps}.pt"
             torch.save(
                 {
@@ -3048,6 +3265,15 @@ def main() -> None:
             print(f"Saved {ckpt_path}")
 
         step += 1
+
+    if step >= num_steps:
+        completion_reason = "planned_steps"
+
+    if distributed.enabled:
+        dist.barrier()
+        if not distributed.is_primary:
+            finalize_distributed(distributed)
+            return
 
     final_eval_step = max(0, step - 1)
     final_val_steps = (
@@ -3062,7 +3288,7 @@ def main() -> None:
     )
     if need_final_eval:
         eval_result = evaluate(
-            model,
+            core_model,
             val_tokens,
             seq_len=seq_len,
             batch_size=batch_size,
@@ -3136,7 +3362,12 @@ def main() -> None:
     artifact_headroom = artifact_headroom_bytes(artifact_bytes)
     artifact_budget_status = artifact_status(artifact_bytes)
     run_results = {
-        "completed": True,
+        "completed": completion_reason == "planned_steps",
+        "finalized": True,
+        "completion_reason": completion_reason,
+        "wallclock_stop_requested": wallclock_stop_requested,
+        "max_wallclock_seconds": float(max_wallclock_seconds),
+        "wallclock_warmdown_seconds": float(wallclock_warmdown_seconds),
         "final_step": int(step),
         "planned_steps": int(num_steps),
         "seen_train_tokens": int(seen_train_tokens),
@@ -3204,6 +3435,8 @@ def main() -> None:
         summary["system/peak_mem_reserved_mib"] = peak_reserved_mib
         summary["runtime/elapsed_sec_final"] = float(elapsed_sec)
         summary["runtime/seen_train_tokens_final"] = int(seen_train_tokens)
+        summary["runtime/completion_reason_final"] = completion_reason
+        summary["runtime/wallclock_stop_requested_final"] = wallclock_stop_requested
         summary["throughput/steady_state_tokens_per_s_final"] = steady_state_tok_s
         summary["compile/trigger_step_final"] = compile_trigger_step
         summary["compile/duration_sec_final"] = float(compile_duration_sec)
@@ -3242,6 +3475,7 @@ def main() -> None:
         summary["artifact/status_final"] = artifact_budget_status
         summary["artifact/limit_bytes"] = ARTIFACT_LIMIT_BYTES
         wandb_run.finish()
+    finalize_distributed(distributed)
     print(f"Training complete. Final checkpoint: {final_path}")
 
 

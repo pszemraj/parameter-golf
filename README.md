@@ -7,7 +7,7 @@ does not preserve the upstream transformer baseline, MLX baseline, or historical
 
 ## Maintained Path
 
-- `train_gpt.py`: root wrapper for the Core/Amplifier trainer
+- `train_gpt.py`: root K7 Core/Amplifier entrypoint for final timed training
 - `train_core_amplifier.py`: maintained trainer
 - `inspect_model.py`: frozen spec builder and inspector
 - `core_amplifier_lm/`: model, spec, config, scan backend, and experiment code
@@ -56,10 +56,16 @@ blocks0_d128_l5_i512
 trigram_top_k=7
 seq_len=2048
 bptt_chunks=2
+train_gpt.py wallclock cap=570 seconds with 45 second warmdown
 seeds=1337,2027,3141 stability read
 mean_full_val_bpb=1.9493757773
 artifact_estimate_bytes~=14,916,000
 ```
+
+`train_gpt.py` defaults to the K7 finalist contract for fresh root builds. It
+uses all visible CUDA devices by spawning `torchrun` unless already launched
+under `torchrun`; set `COREAMP_AUTO_TORCHRUN=0` for a deliberate single-process
+debug run.
 
 The active finalist/preflight commands are in
 [docs/5090_final_week_plan.md](docs/5090_final_week_plan.md#active-commands).

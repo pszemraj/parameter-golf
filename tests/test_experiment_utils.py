@@ -325,6 +325,7 @@ def test_summarize_run_dir_reads_structured_artifacts(tmp_path: Path):
                 "batch_size": 256,
                 "grad_accum": 1,
                 "local_step_tokens": 262144,
+                "local_effective_step_tokens": 262144,
                 "effective_step_tokens": 262144,
                 "learning_rate": 0.003,
                 "min_lr": 0.0003,
@@ -420,6 +421,7 @@ def test_summarize_run_dir_reads_structured_artifacts(tmp_path: Path):
     assert row["validation_source"] == "explicit_val_shard"
     assert row["repo_code_bytes"] == "654321"
     assert row["local_step_tokens"] == "262144"
+    assert row["local_effective_step_tokens"] == "262144"
     assert row["effective_step_tokens"] == "262144"
     assert row["warmup_steps"] == "50"
     assert row["lr_hold_steps"] == "750"
@@ -430,6 +432,48 @@ def test_summarize_run_dir_reads_structured_artifacts(tmp_path: Path):
     assert row["gpu_total_memory_mib"] == "32109"
     assert row["blas_prefer_cublaslt"] == "true"
     assert row["tokenizer_sha256"] == "tokenizer-sha"
+
+
+def test_summarize_run_dir_marks_time_capped_artifacts_finalized(tmp_path: Path) -> None:
+    """Wallclock-capped root runs should not summarize as spec-only."""
+    run_dir = tmp_path / "run_finalized"
+    run_dir.mkdir()
+    (run_dir / "config.json").write_text("{}", encoding="utf-8")
+    (run_dir / "spec.pt").write_bytes(b"spec")
+    _write_json(
+        run_dir / "resolved_config.json",
+        {
+            "run_name": "run_finalized",
+            "training": {
+                "num_steps": 8192,
+                "local_step_tokens": 131072,
+                "local_effective_step_tokens": 131072,
+                "effective_step_tokens": 1048576,
+            },
+            "model": {},
+            "runtime": {},
+            "data": {},
+        },
+    )
+    _write_json(run_dir / "run_metadata.json", {})
+    _write_json(
+        run_dir / "run_results.json",
+        {
+            "completed": False,
+            "finalized": True,
+            "completion_reason": "max_wallclock_seconds",
+            "final_step": 512,
+            "seen_train_tokens": 536870912,
+        },
+    )
+    _write_jsonl(run_dir / "metrics.jsonl", [{"kind": "train", "step": 0}])
+
+    row = summarize_run_dir(run_dir)
+
+    assert row["status"] == "finalized"
+    assert row["completion_reason"] == "max_wallclock_seconds"
+    assert row["finalized"] == "true"
+    assert row["effective_step_tokens"] == "1048576"
 
 
 def test_rebuild_summary_cli_writes_tsv_and_markdown(tmp_path: Path):

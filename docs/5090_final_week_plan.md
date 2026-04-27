@@ -114,6 +114,14 @@ The local adaptive closeout path completed and promoted K7. Keep using the
 adaptive runner when changing planner logic, but the next evidence step is H100
 portability for the K7 finalist, not another local architecture search.
 
+The root `train_gpt.py` entrypoint now defaults to this K7 finalist for fresh
+builds. It is the timed final-training path, with `MAX_WALLCLOCK_SECONDS=570`
+and `WALLCLOCK_WARMDOWN_SECONDS=45` by default so `final.pt` and the int8
+payload are written before an external 10-minute harness can terminate the
+process. Time-capped root runs are finalized but marked
+`completed=false`/`completion_reason=max_wallclock_seconds` unless they also
+reach the planned step count.
+
 Tiny local path after changing adaptive planning logic:
 
 ```bash
@@ -263,6 +271,38 @@ The H100 portability gate is:
 - seed `1337` BPB within roughly `0.003` to `0.005` of the 5090 K7 seed
   `1337` read, `1.9499987725`.
 
+## Root Final Entrypoint
+
+Use this path when testing the same root command shape expected by final
+execution:
+
+```bash
+python train_gpt.py
+```
+
+If more than one CUDA device is visible, `train_gpt.py` delegates to:
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node=<visible_gpus> train_gpt.py
+```
+
+When already launched under `torchrun`, rank zero builds the K7 shared model
+directory and nonzero ranks wait for `config.json` and `spec.pt` before entering
+the trainer. The trainer wraps the Core/Amplifier module with DDP, keeps frozen
+buffers from being broadcast every step, uses rank-specific random training
+streams, records global token counts including `WORLD_SIZE`, and writes final
+artifacts only from rank zero.
+
+Useful root overrides:
+
+```bash
+MODEL_DIR=core_amp_run
+MAX_WALLCLOCK_SECONDS=570
+WALLCLOCK_WARMDOWN_SECONDS=45
+COREAMP_AUTO_TORCHRUN=0     # deliberate single-process debug only
+COREAMP_NPROC_PER_NODE=8    # explicit torchrun process count
+```
+
 After one H100 seed passes, reuse the built shared spec and run the remaining
 stability seeds on separate visible GPUs:
 
@@ -349,11 +389,12 @@ Before final submission, assemble a non-record record folder with:
 Smoke the record folder on H100 with one visible GPU:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python train_gpt.py
+CUDA_VISIBLE_DEVICES=0 COREAMP_AUTO_TORCHRUN=0 python train_gpt.py
 ```
 
-The goal is reproducibility and honest non-record evidence, not a late DDP or
-transformer-style rewrite.
+The goal is reproducibility and honest non-record evidence. The root DDP path is
+only data-parallel training of the same frozen-statistical-memory plus minGRU
+controller; it does not add transformer-style token-token mixing.
 
 ## Diagnostics
 

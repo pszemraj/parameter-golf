@@ -15,6 +15,7 @@ from train_core_amplifier import (
     file_sha256,
     format_eval_sample,
     full_validation_steps,
+    should_stop_for_wallclock,
     validate_exact_bpb_targets,
 )
 from train_core_amplifier import _format_debug_vector
@@ -30,6 +31,27 @@ def test_format_debug_vector_keeps_all_values():
 
 def test_format_debug_vector_handles_empty_values():
     assert _format_debug_vector([]) == "none"
+
+
+def test_wallclock_guard_reserves_warmdown_and_next_step():
+    assert not should_stop_for_wallclock(
+        elapsed_sec=100.0,
+        max_wallclock_seconds=0.0,
+        warmdown_seconds=45.0,
+        estimated_next_step_seconds=2.0,
+    )
+    assert not should_stop_for_wallclock(
+        elapsed_sec=522.9,
+        max_wallclock_seconds=570.0,
+        warmdown_seconds=45.0,
+        estimated_next_step_seconds=2.0,
+    )
+    assert should_stop_for_wallclock(
+        elapsed_sec=523.0,
+        max_wallclock_seconds=570.0,
+        warmdown_seconds=45.0,
+        estimated_next_step_seconds=2.0,
+    )
 
 
 def test_full_validation_steps_covers_stream_once():

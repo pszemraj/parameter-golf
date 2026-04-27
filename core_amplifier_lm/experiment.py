@@ -28,6 +28,8 @@ from .config import trigram_memory_config_value
 SUMMARY_FIELDS = [
     "run_name",
     "status",
+    "completion_reason",
+    "finalized",
     "phase",
     "git_commit",
     "seed",
@@ -62,6 +64,7 @@ SUMMARY_FIELDS = [
     "batch_size",
     "grad_accum",
     "local_step_tokens",
+    "local_effective_step_tokens",
     "effective_step_tokens",
     "learning_rate",
     "min_lr",
@@ -707,6 +710,8 @@ def summarize_run_dir(run_dir: str | Path) -> dict[str, str]:
     status = "partial"
     if results.get("completed"):
         status = "completed"
+    elif results.get("finalized"):
+        status = "finalized"
     elif (root / "spec.pt").exists():
         status = "spec_only"
     if not (root / "config.json").exists():
@@ -715,6 +720,8 @@ def summarize_run_dir(run_dir: str | Path) -> dict[str, str]:
     row: dict[str, str] = {
         "run_name": _stringify(resolved.get("run_name") or metadata.get("run_name") or root.name),
         "status": status,
+        "completion_reason": _stringify(results.get("completion_reason")),
+        "finalized": _stringify(results.get("finalized")),
         "phase": _stringify(resolved.get("phase")),
         "git_commit": _stringify(metadata.get("git_commit")),
         "seed": _stringify(resolved.get("seed")),
@@ -749,6 +756,7 @@ def summarize_run_dir(run_dir: str | Path) -> dict[str, str]:
         "batch_size": _stringify(training.get("batch_size")),
         "grad_accum": _stringify(training.get("grad_accum")),
         "local_step_tokens": _stringify(training.get("local_step_tokens")),
+        "local_effective_step_tokens": _stringify(training.get("local_effective_step_tokens")),
         "effective_step_tokens": _stringify(training.get("effective_step_tokens")),
         "learning_rate": _stringify(training.get("learning_rate")),
         "min_lr": _stringify(training.get("min_lr")),
