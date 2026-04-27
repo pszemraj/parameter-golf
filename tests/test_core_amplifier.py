@@ -530,6 +530,15 @@ def test_training_token_file_fingerprint_tracks_train_shard_set(tmp_path: Path):
     before = training_token_file_fingerprint(shard_dir)
     assert before["train_file_count"] == 1
     assert before["train_total_bytes"] == 6
+    assert before["version"] == 2
+
+    copied = tmp_path / "copied_shards"
+    copied.mkdir()
+    np.array([1, 2, 3], dtype=np.uint16).tofile(copied / "fineweb_train_000000.bin")
+    np.array([4, 5], dtype=np.uint16).tofile(copied / "fineweb_val_000000.bin")
+    copied_before = training_token_file_fingerprint(copied)
+    assert copied_before["digest"] == before["digest"]
+    assert copied_before["source"] != before["source"]
 
     np.array([6, 7], dtype=np.uint16).tofile(shard_dir / "fineweb_train_000001.bin")
     after = training_token_file_fingerprint(shard_dir)

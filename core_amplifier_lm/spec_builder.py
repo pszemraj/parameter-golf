@@ -1101,20 +1101,22 @@ def training_token_file_fingerprint(source: str | Path) -> dict[str, object]:
     entries: list[dict[str, object]] = []
     total_bytes = 0
     for path in files:
-        resolved = path.expanduser().resolve()
-        stat = resolved.stat()
+        stat = path.stat()
         try:
-            rel = str(resolved.relative_to(root))
+            rel = str(path.relative_to(root))
         except ValueError:
-            rel = str(resolved)
+            rel = path.name
         total_bytes += int(stat.st_size)
         entries.append({"path": rel, "bytes": int(stat.st_size)})
-    payload = {"version": 1, "source": str(p), "files": entries}
+    # The resolved source path is reported below for auditability, but it is not
+    # part of the digest. Local 5090 and H100 hosts can mount the same shards at
+    # different absolute paths; data identity is the ordered train shard set.
+    payload = {"version": 2, "files": entries}
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return {
-        "version": 1,
+        "version": 2,
         "source": str(p),
         "train_file_count": len(entries),
         "train_total_bytes": total_bytes,
@@ -1154,7 +1156,9 @@ def _token_file_tail(path: Path, *, storage_dtype: str, count: int = 2) -> np.nd
     return np.asarray(view[-take:], dtype=np.int32)
 
 
-def _count_trigram_block(args: tuple[int, list[Path], np.ndarray, int, str, int, str, bool]):
+def _count_trigram_block(
+    args: tuple[int, list[Path], np.ndarray, int, str, int, str, bool],
+) -> dict[str, object]:
     """Count one contiguous block of token files into a local dense table.
 
     :param tuple args: Worker arguments.
@@ -1245,10 +1249,11 @@ def _count_trigram_dense_parallel(
     num_contexts = vocab_size * vocab_size
     blocks = _split_contiguous_files(files, count_workers)
     workers = len(blocks)
+    tmpdir = Path(tempfile.gettempdir())
     _preflight_parallel_trigram_count(
         vocab_size=vocab_size,
         count_workers=workers,
-        tmpdir=Path(tempfile.gettempdir()),
+        tmpdir=tmpdir,
     )
     counts = np.zeros((num_contexts, vocab_size), dtype=np.uint32)
     started = time.monotonic()
@@ -1258,12 +1263,13 @@ def _count_trigram_dense_parallel(
         table_gb = counts.nbytes / 1e9
         print(
             f"  parallel trigram memory counting: {workers} workers, "
-            f"worker_tables={workers}x{table_gb:.2f} GB, shard_blocks={per_worker}",
+            f"worker_tables={workers}x{table_gb:.2f} GB, "
+            f"tmpdir={tmpdir}, shard_blocks={per_worker}",
             flush=True,
         )
 
-    with tempfile.TemporaryDirectory(prefix="trigram_memory_counts_") as tmp:
-        tmpdir = Path(tmp)
+    with tempfile.TemporaryDirectory(prefix="trigram_memory_counts_", dir=tmpdir) as tmp:
+        worker_tmpdir = Path(tmp)
         worker_args = []
         for worker_id, (start_idx, block) in enumerate(blocks):
             initial_carry = (
@@ -1279,7 +1285,7 @@ def _count_trigram_dense_parallel(
                     int(vocab_size),
                     storage_dtype,
                     int(chunk_size),
-                    str(tmpdir / f"worker_{worker_id}.npy"),
+                    str(worker_tmpdir / f"worker_{worker_id}.npy"),
                     bool(verbose),
                 )
             )

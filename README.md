@@ -44,7 +44,9 @@ Check shard coverage before long cached builds:
 conda run -s --name train python tools/check_dataset_shards.py \
   data/datasets/fineweb10B_sp1024 \
   --expected-train-files 195 \
-  --expected-val-files 1
+  --expected-val-files 1 \
+  --expected-train-tokens 19473201340 \
+  --expected-val-tokens 62021846
 ```
 
 ## Current Candidate

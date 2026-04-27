@@ -89,7 +89,9 @@ counts. Check local shard coverage before long cache builds:
 conda run -s --name train python tools/check_dataset_shards.py \
   data/datasets/fineweb10B_sp1024 \
   --expected-train-files 195 \
-  --expected-val-files 1
+  --expected-val-files 1 \
+  --expected-train-tokens 19473201340 \
+  --expected-val-tokens 62021846
 ```
 
 ## Seed Policy
@@ -145,12 +147,22 @@ Assumptions:
 - The first serious host must download the shards and build the K7 shared spec
   once. Later seeds should reuse the shared spec under
   `~/.cache/experiments/param-golf-coreamp/shared_specs/`.
+- The parallel trigram counter writes worker-local dense tables under Python's
+  temp directory. With `vocab=1024` and `--count-workers 4`, plan for about
+  `17.2 GB` of temp-disk headroom in addition to CPU RAM.
 
 Clone and install:
 
 ```bash
+cd /workspace
 git clone --branch exp/coreamp https://github.com/pszemraj/parameter-golf.git parameter-golf
 cd parameter-golf
+
+export HF_HOME=/workspace/.cache/huggingface
+export TMPDIR=/workspace/tmp
+export COREAMP_SPEC_CACHE_ROOT=/workspace/.cache/experiments/param-golf-coreamp
+mkdir -p "$HF_HOME" "$TMPDIR" "$COREAMP_SPEC_CACHE_ROOT"
+df -h /workspace "$TMPDIR" "$HF_HOME" "$COREAMP_SPEC_CACHE_ROOT"
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -166,7 +178,7 @@ print("torch", torch.__version__, "cuda", torch.version.cuda)
 print("cuda_available", torch.cuda.is_available())
 if torch.cuda.is_available():
     print("gpu", torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
-print("accelerated_scan", accelerated_scan.__version__)
+print("accelerated_scan", getattr(accelerated_scan, "__version__", "unknown"))
 print("wandb", wandb.__version__)
 PY
 ```
@@ -189,7 +201,9 @@ python data/cached_challenge_fineweb.py \
 python tools/check_dataset_shards.py \
   data/datasets/fineweb10B_sp1024 \
   --expected-train-files 195 \
-  --expected-val-files 1
+  --expected-val-files 1 \
+  --expected-train-tokens 19473201340 \
+  --expected-val-tokens 62021846
 ```
 
 Run a small stack smoke after data is present:
@@ -352,6 +366,29 @@ find experiments/5090_architecture \
 The K7 preflight payload default remains `1,267,367` bytes. Preflight writes
 durable evidence as `artifact_preflight.json` beside the prepared shared spec.
 
+## Timing and Data Identity
+
+The aligned H100 sequence intentionally separates:
+
+1. shared frozen-spec build and artifact preflight
+2. controller training from the prepared spec
+
+The training run's `elapsed_sec` is therefore warm-spec controller training plus
+periodic/final eval. Do not cite it as cold end-to-end time for building frozen
+statistics, building K7 trigram memory, and training the controller. For final
+evidence, report the preflight artifact record, the shared-spec path, and the
+training run results separately.
+
+`training_token_file_fingerprint(...).digest` is path-independent as of the K7
+H100 handoff. It hashes the ordered train-shard names and byte sizes, while the
+resolved `source` path is reported separately for audit logs. A different local
+mount path should not imply different data; different token counts, train shard
+sets, trigram tensor shapes, validation source, scan backend, artifact status,
+or BPB drift still require investigation.
+
+Old shared-spec manifests with fingerprint `version=1` may fail validation after
+this change. Rebuild the shared spec instead of relaxing the manifest check.
+
 ## Stop Rules
 
 Keep K7 as the confirmed local candidate and stop architecture churn unless H100
@@ -391,6 +428,11 @@ Smoke the record folder on H100 with one visible GPU:
 ```bash
 CUDA_VISIBLE_DEVICES=0 COREAMP_AUTO_TORCHRUN=0 python train_gpt.py
 ```
+
+TODO after the first audited H100 K7 result: create the record folder under
+`records/track_non_record_16mb/` with the final K7 evidence table, exact artifact
+accounting, and the runnable root entrypoint/dependencies copied or vendored as
+needed for that folder's smoke test.
 
 The goal is reproducibility and honest non-record evidence. The root DDP path is
 only data-parallel training of the same frozen-statistical-memory plus minGRU

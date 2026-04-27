@@ -29,6 +29,23 @@ DTYPE_MAP = {
 }
 
 
+def parse_count(raw: str) -> int:
+    """Parse a human-friendly non-negative integer count.
+
+    :param str raw: Integer string, optionally containing commas or underscores.
+    :return int: Parsed count.
+    :raises argparse.ArgumentTypeError: If the value is not a non-negative integer.
+    """
+    text = raw.replace(",", "").replace("_", "")
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer count: {raw!r}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"count must be non-negative: {raw!r}")
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments.
 
@@ -39,6 +56,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--storage-dtype", default="uint16", choices=sorted(DTYPE_MAP))
     ap.add_argument("--expected-train-files", type=int, default=None)
     ap.add_argument("--expected-val-files", type=int, default=None)
+    ap.add_argument("--expected-train-tokens", type=parse_count, default=None)
+    ap.add_argument("--expected-val-tokens", type=parse_count, default=None)
     ap.add_argument("--json", action="store_true", help="Emit JSON instead of text")
     return ap.parse_args()
 
@@ -133,6 +152,21 @@ def main() -> None:
         failures.append(
             f"expected {args.expected_val_files} validation files, got "
             f"{report['validation']['files']}"
+        )
+    if (
+        args.expected_train_tokens is not None
+        and report["train"]["tokens"] != args.expected_train_tokens
+    ):
+        failures.append(
+            f"expected {args.expected_train_tokens} train tokens, got {report['train']['tokens']}"
+        )
+    if (
+        args.expected_val_tokens is not None
+        and report["validation"]["tokens"] != args.expected_val_tokens
+    ):
+        failures.append(
+            f"expected {args.expected_val_tokens} validation tokens, got "
+            f"{report['validation']['tokens']}"
         )
 
     if args.json:
