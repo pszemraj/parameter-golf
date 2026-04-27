@@ -22,7 +22,7 @@ bptt_chunks = 2
 steps = 8192
 lr = 0.0035
 lr_hold_steps = 7000
-stability seeds = 1337, 2027, 3141
+seed = 1337
 ```
 
 Completed full-validation reads:
@@ -37,11 +37,10 @@ Completed full-validation reads:
 | K7 `seq4096` BPTT1 | `1.9505157936` | `1,174,896` | `14,968,343` | rejected follow-up |
 | K6 `seq4096` probe | `2.0023792949` | `1,177,137` | `13,766,373` | 512M context signal |
 
-K7 beats K6 `seq2048` BPTT2 by about `0.0073` BPB at seed `1337`, and the
-three-seed K7 mean beats the three-seed K6 mean by about `0.0063` BPB. K7 leaves
-about `1.08 MB` artifact headroom. K8 is not a default next step because the
-K6 to K7 fixed-spec gzip increase was already about the same size as the
-remaining headroom.
+K7 beats K6 `seq2048` BPTT2 by about `0.0073` BPB at seed `1337`. K7 leaves
+about `1.08 MB` artifact headroom. K8 is not a default next step because the K6
+to K7 fixed-spec gzip increase was already about the same size as the remaining
+headroom.
 
 The K6 `seq4096` probe is not a finalist by its own final BPB because it only
 trained for 512M tokens, but it exposed a matched-token curve signal that must
@@ -53,22 +52,9 @@ follow-up. That follow-up completed at `1.9505157936` BPB on seed `1337`, which
 does not beat the K7 `seq2048` seed-`1337` row (`1.9499987725`) and adds artifact
 bytes. Treat K7 `seq2048` BPTT2 as the H100 target unless new evidence beats it.
 
-Completed finalist stability rows:
-
-| Top-K | Seed | Full-val BPB | Artifact bytes | Artifact status |
-|---:|---:|---:|---:|---|
-| `6` | `1337` | `1.9572908661` | `13,798,090` | `LEFT_ON_TABLE` |
-| `6` | `2027` | `1.9551450488` | `13,816,234` | `LEFT_ON_TABLE` |
-| `6` | `3141` | `1.9546511147` | `13,816,463` | `LEFT_ON_TABLE` |
-| `7` | `1337` | `1.9499987725` | `14,916,615` | `LEFT_ON_TABLE` |
-| `7` | `2027` | `1.9506748607` | `14,915,789` | `LEFT_ON_TABLE` |
-| `7` | `3141` | `1.9474536988` | `14,916,246` | `LEFT_ON_TABLE` |
-
-K6 mean BPB is `1.9556956765`; stdev is `0.0014033763`. K7 mean BPB is
-`1.9493757773`; stdev is `0.0016985474`. All current K7 rows completed step
-`8192`, used exact BPB and full validation coverage, reported
-`validation_source=explicit_val_shard`, used `assoc_accel`, and stayed below
-the 16 MB artifact limit.
+The active K7 seed-`1337` row completed step `8192`, used exact BPB and full
+validation coverage, reported `validation_source=explicit_val_shard`, used
+`assoc_accel`, and stayed below the 16 MB artifact limit.
 
 ## Protocol
 
@@ -113,9 +99,8 @@ Seeds are not a search axis.
   closeout.
 - Do not add additional seeds for LR selection, geometry selection, top-K
   selection, or normal finalist closeout.
-- A multi-seed finalist run requires both an explicit user request and
-  `--finalist-stability-check`. Treat it as a stability report, not model
-  selection.
+- Seed replication is not part of the normal challenge workflow. Only use it
+  for a separately requested audit, and require `--finalist-stability-check`.
 - Never pick a winner by best seed.
 
 The planner enforces this for finalist closeout: multiple `--finalist-seeds`
@@ -394,45 +379,11 @@ COREAMP_AUTO_TORCHRUN=0     # deliberate single-process debug only
 COREAMP_NPROC_PER_NODE=8    # explicit torchrun process count
 ```
 
-After one H100 seed passes, reuse the built shared spec and run the remaining
-stability seeds on separate visible GPUs:
+After one H100 seed-`1337` run passes the audit, move to record-folder packaging
+and root-entrypoint smoke. Do not run extra H100 seeds unless a separate audit is
+explicitly requested.
 
-```bash
-seeds=(2027 3141)
-gpus=(1 2)
-
-for i in "${!seeds[@]}"; do
-  CUDA_VISIBLE_DEVICES="${gpus[$i]}" \
-  PYTHON="$PWD/.venv/bin/python" \
-  bash scripts/run_5090_trigram_aligned_geometry_screen.sh \
-    --run-version h100_seq2048_bptt2_k7 \
-    --seeds "${seeds[$i]}" \
-    --geometry-label blocks0_d128_l5_i512 \
-    --geometry-core-dim 128 \
-    --geometry-core-layers 5 \
-    --geometry-core-inner-dim 512 \
-    --trigram-top-k 7 \
-    --geometry-seq-len 2048 \
-    --geometry-batch-size 32 \
-    --geometry-bptt-chunks 2 \
-    --target-effective-step-tokens 131072 \
-    --num-steps 8192 \
-    --lr-hold-steps 7000 \
-    --val-every 1024 \
-    --log-every 512 \
-    --log-state-every 4096 \
-    --save-every 4096 \
-    --geometry-train-label 1b_seq2048_bptt2_k7_h100 \
-    --preflight-trainable-payload-bytes 1267367 \
-    --full-val-final \
-    --count-workers 4 &
-done
-
-wait
-```
-
-The aligned launcher is single-process per seed. Do not run it under `torchrun`;
-use separate `CUDA_VISIBLE_DEVICES` assignments for parallel independent seeds.
+The aligned launcher is single-process. Do not run it under `torchrun`.
 
 Summarize H100 rows from local artifacts, not screenshots:
 

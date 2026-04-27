@@ -70,7 +70,7 @@ branch_lags = 1,2,3,4,6,8,12,16,24,32,48,64
 With K7 `seq2048` BPTT2, this is the current local leader:
 
 ```text
-three-seed mean val_bpb = 1.9493757773
+seed 1337 val_bpb = 1.9499987725
 artifact estimate ~= 14,916,000 bytes
 ```
 
@@ -86,5 +86,5 @@ diagnostic shows a specific bottleneck:
 If blocks return, test them through `d64` or reduced branch counts first.
 `d128+` with 12 branches and frozen blocks grows square matrix costs quickly.
 
-Seed policy for shape work stays simple: seed `1337` only unless the user
-explicitly asks for a stability report.
+Seed policy for shape work stays simple: seed `1337` only. Do not add seed
+replication to normal shape, top-K, or H100 follow-up work.

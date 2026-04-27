@@ -33,18 +33,14 @@ LOG_DIR_SET="0"
 RUN_BENCHMARK_SET="0"
 BASELINE_BPB=""
 FINALIST_LABEL="blocks0_d128_l5_i512"
-K6_RUN_VERSION="geom1_seq2048_bptt2_k6"
 K7_PREFLIGHT_RUN_VERSION="geom1_seq2048_bptt2_k7_preflight"
 K7_RUN_VERSION="geom1_seq2048_bptt2_k7"
 SEQ4096_RUN_VERSION="geom1_seq4096_k6_probe"
 K7_PREFLIGHT_MAX_BYTES="15500000"
-K7_PROMOTION_BPB="0.004"
 PREFLIGHT_TRAINABLE_PAYLOAD_BYTES="1267367"
-K6_RUN_VERSION_SET="0"
 K7_PREFLIGHT_RUN_VERSION_SET="0"
 K7_RUN_VERSION_SET="0"
 SEQ4096_RUN_VERSION_SET="0"
-K7_PROMOTION_BPB_SET="0"
 K7_SEQ_LEN="2048"
 K7_BATCH_SIZE="32"
 K7_BPTT_CHUNKS="2"
@@ -83,7 +79,7 @@ Adaptive 5090 closeout:
   2. confirm at most N promoted geometry rows
   3. run BPTT2 only on the best completed confirmation
   4. run one K4 screen on the selected best geometry/BPTT setting
-  5. optionally run K7 finalist preflight, gated K7 training, stability, and seq4096 probe
+  5. optionally run K7 finalist preflight, gated K7 training, and seq4096 probe
 
 Options:
   --run-version VALUE          default: geom1
@@ -92,16 +88,14 @@ Options:
   --benchmark-json PATH
   --count-workers VALUE        trigram count workers for any cache miss
   --max-confirmations VALUE    default: 2
-  --start-at VALUE             frontier|confirm|bptt|k4|k7-preflight|k7|k7-stability|seq4096
-  --stop-after VALUE           frontier|confirm|bptt|k4|k7-preflight|k7|k7-stability|seq4096
+  --start-at VALUE             frontier|confirm|bptt|k4|k7-preflight|k7|seq4096
+  --stop-after VALUE           frontier|confirm|bptt|k4|k7-preflight|k7|seq4096
   --baseline-bpb VALUE
   --finalist-label VALUE       default: blocks0_d128_l5_i512
-  --k6-run-version VALUE       default: geom1_seq2048_bptt2_k6
   --k7-preflight-run-version VALUE
   --k7-run-version VALUE
   --seq4096-run-version VALUE
   --k7-preflight-max-bytes VALUE
-  --k7-promotion-bpb VALUE
   --preflight-trainable-payload-bytes VALUE
   --run-benchmark | --no-run-benchmark
   --run-id VALUE
@@ -124,12 +118,10 @@ while [[ $# -gt 0 ]]; do
     --stop-after) STOP_AFTER="$2"; shift 2 ;;
     --baseline-bpb) BASELINE_BPB="$2"; shift 2 ;;
     --finalist-label) FINALIST_LABEL="$2"; shift 2 ;;
-    --k6-run-version) K6_RUN_VERSION="$2"; K6_RUN_VERSION_SET="1"; shift 2 ;;
     --k7-preflight-run-version) K7_PREFLIGHT_RUN_VERSION="$2"; K7_PREFLIGHT_RUN_VERSION_SET="1"; shift 2 ;;
     --k7-run-version) K7_RUN_VERSION="$2"; K7_RUN_VERSION_SET="1"; shift 2 ;;
     --seq4096-run-version) SEQ4096_RUN_VERSION="$2"; SEQ4096_RUN_VERSION_SET="1"; shift 2 ;;
     --k7-preflight-max-bytes) K7_PREFLIGHT_MAX_BYTES="$2"; shift 2 ;;
-    --k7-promotion-bpb) K7_PROMOTION_BPB="$2"; K7_PROMOTION_BPB_SET="1"; shift 2 ;;
     --preflight-trainable-payload-bytes) PREFLIGHT_TRAINABLE_PAYLOAD_BYTES="$2"; shift 2 ;;
     --run-benchmark) RUN_BENCHMARK="1"; RUN_BENCHMARK_SET="1"; shift ;;
     --no-run-benchmark) RUN_BENCHMARK="0"; RUN_BENCHMARK_SET="1"; shift ;;
@@ -148,7 +140,7 @@ done
 
 for boundary in "${START_AT}" "${STOP_AFTER}"; do
   case "${boundary}" in
-    frontier|confirm|bptt|k4|k7-preflight|k7|k7-stability|seq4096) ;;
+    frontier|confirm|bptt|k4|k7-preflight|k7|seq4096) ;;
     *)
       echo "Invalid adaptive boundary: ${boundary}" >&2
       usage >&2
@@ -188,12 +180,6 @@ if [[ "${SMOKE_TEST}" == "1" ]]; then
   fi
   if [[ "${SEQ4096_RUN_VERSION_SET}" == "0" ]]; then
     SEQ4096_RUN_VERSION="${RUN_VERSION}_seq4096"
-  fi
-  if [[ "${K6_RUN_VERSION_SET}" == "0" ]]; then
-    K6_RUN_VERSION="${K7_RUN_VERSION}"
-  fi
-  if [[ "${K7_PROMOTION_BPB_SET}" == "0" ]]; then
-    K7_PROMOTION_BPB="-999.0"
   fi
   K7_SEQ_LEN="${SMOKE_SEQ_LEN}"
   K7_BATCH_SIZE="${SMOKE_BATCH_SIZE}"
@@ -238,8 +224,7 @@ stage_rank() {
     k4) echo 4 ;;
     k7-preflight) echo 5 ;;
     k7) echo 6 ;;
-    k7-stability) echo 7 ;;
-    seq4096) echo 8 ;;
+    seq4096) echo 7 ;;
     *) echo 999 ;;
   esac
 }
@@ -379,28 +364,6 @@ run_plan_script() {
   esac
 }
 
-run_results_path() {
-  local seed="$1"
-  local run_version="$2"
-  FINALIST_LABEL="${FINALIST_LABEL}" SEED_VALUE="${seed}" RUN_VERSION_VALUE="${run_version}" REPO_ROOT="${REPO_ROOT}" \
-    "${PYTHON_BIN}" - <<'PY'
-import os
-import sys
-from pathlib import Path
-
-root = (
-    Path(os.environ["REPO_ROOT"])
-    / "experiments"
-    / "5090_architecture"
-    / f"{os.environ['FINALIST_LABEL']}_trigram_seed{os.environ['SEED_VALUE']}_{os.environ['RUN_VERSION_VALUE']}"
-)
-paths = list(root.rglob("run_results.json"))
-if not paths:
-    sys.exit(f"run_results.json not found under {root}")
-print(max(paths, key=lambda p: p.stat().st_mtime))
-PY
-}
-
 json_field() {
   local path="$1"
   local field="$2"
@@ -431,16 +394,6 @@ op = sys.argv[2]
 rhs = float(sys.argv[3])
 ops = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 raise SystemExit(0 if ops[op](lhs, rhs) else 1)
-PY
-}
-
-bpb_improvement() {
-  local baseline="$1"
-  local candidate="$2"
-  "${PYTHON_BIN}" - "${baseline}" "${candidate}" <<'PY'
-import sys
-
-print(float(sys.argv[1]) - float(sys.argv[2]))
 PY
 }
 
@@ -535,12 +488,10 @@ start_at=${START_AT}
 stop_after=${STOP_AFTER}
 count_workers=${TRIGRAM_COUNT_WORKERS}
 finalist_label=${FINALIST_LABEL}
-k6_run_version=${K6_RUN_VERSION}
 k7_preflight_run_version=${K7_PREFLIGHT_RUN_VERSION}
 k7_run_version=${K7_RUN_VERSION}
 seq4096_run_version=${SEQ4096_RUN_VERSION}
 k7_preflight_max_bytes=${K7_PREFLIGHT_MAX_BYTES}
-k7_promotion_bpb=${K7_PROMOTION_BPB}
 preflight_trainable_payload_bytes=${PREFLIGHT_TRAINABLE_PAYLOAD_BYTES}
 k7_contract=steps:${K7_STEPS} hold:${K7_HOLD_STEPS} seq:${K7_SEQ_LEN} batch:${K7_BATCH_SIZE} bptt:${K7_BPTT_CHUNKS}
 seq4096_contract=steps:${SEQ4096_STEPS} hold:${SEQ4096_HOLD_STEPS} seq:${SEQ4096_SEQ_LEN} batch:${SEQ4096_BATCH_SIZE} bptt:${SEQ4096_BPTT_CHUNKS}
@@ -627,7 +578,7 @@ if should_run_stage k7-preflight; then
   preflight_rc=$?
   set -e
   check_k7_preflight_gate "${preflight_rc}"
-elif should_run_stage k7 || should_run_stage k7-stability; then
+elif should_run_stage k7; then
   check_k7_preflight_gate 0
 fi
 
@@ -650,63 +601,6 @@ if should_run_stage k7; then
     echo
     echo "=== k7 skipped ==="
     echo "K7 artifact gate did not pass."
-  fi
-fi
-
-if should_run_stage k7-stability; then
-  if [[ "${K7_ALLOWED}" != "1" ]]; then
-    echo
-    echo "=== k7-stability skipped ==="
-    echo "K7 artifact gate did not pass."
-  elif [[ "${DRY_RUN}" == "1" ]]; then
-    write_finalist_plan k7-stability \
-      --run-version "${K7_RUN_VERSION}" \
-      --label "${FINALIST_LABEL}" \
-      --finalist-run-version "${K7_RUN_VERSION}" \
-      --finalist-seeds "1337 2027 3141" \
-      --finalist-stability-check \
-      --finalist-trigram-top-k 7 \
-      --finalist-seq-len "${K7_SEQ_LEN}" \
-      --finalist-batch-size "${K7_BATCH_SIZE}" \
-      --finalist-bptt-chunks "${K7_BPTT_CHUNKS}" \
-      --finalist-steps "${K7_STEPS}" \
-      --finalist-hold-steps "${K7_HOLD_STEPS}" \
-      --finalist-train-label 1b_seq2048_bptt2_k7
-    run_plan_script k7-stability "${PLAN_SCRIPT}"
-  else
-    k6_results="$(run_results_path "${SEED}" "${K6_RUN_VERSION}")"
-    k7_results="$(run_results_path "${SEED}" "${K7_RUN_VERSION}")"
-    k6_bpb="$(json_field "${k6_results}" last_val_bpb)"
-    k7_bpb="$(json_field "${k7_results}" last_val_bpb)"
-    improvement="$(bpb_improvement "${k6_bpb}" "${k7_bpb}")"
-    {
-      echo
-      echo "=== k7_promotion_gate ==="
-      echo "k6_results=${k6_results}"
-      echo "k7_results=${k7_results}"
-      echo "k6_last_val_bpb=${k6_bpb}"
-      echo "k7_last_val_bpb=${k7_bpb}"
-      echo "improvement_bpb=${improvement}"
-      echo "required_improvement_bpb=${K7_PROMOTION_BPB}"
-    } | tee "${LOG_DIR}/k7_promotion_gate.log"
-    if float_compare "${improvement}" ">=" "${K7_PROMOTION_BPB}"; then
-      write_finalist_plan k7-stability \
-        --run-version "${K7_RUN_VERSION}" \
-        --label "${FINALIST_LABEL}" \
-        --finalist-run-version "${K7_RUN_VERSION}" \
-        --finalist-seeds "1337 2027 3141" \
-        --finalist-stability-check \
-        --finalist-trigram-top-k 7 \
-        --finalist-seq-len "${K7_SEQ_LEN}" \
-        --finalist-batch-size "${K7_BATCH_SIZE}" \
-        --finalist-bptt-chunks "${K7_BPTT_CHUNKS}" \
-        --finalist-steps "${K7_STEPS}" \
-        --finalist-hold-steps "${K7_HOLD_STEPS}" \
-        --finalist-train-label 1b_seq2048_bptt2_k7
-      run_plan_script k7-stability "${PLAN_SCRIPT}"
-    else
-      echo "K7 stability skipped by BPB promotion gate."
-    fi
   fi
 fi
 

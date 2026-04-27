@@ -177,7 +177,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--finalist-stability-check",
         action="store_true",
         help=(
-            "Allow multiple finalist seeds for an explicit stability report. "
+            "Allow multiple finalist seeds only for an explicit seed-replication audit. "
             "Default finalist closeout is single-seed; seeds are not a search axis."
         ),
     )

@@ -59,8 +59,8 @@ trigram_top_k=7
 seq_len=2048
 bptt_chunks=2
 train_gpt.py wallclock cap=570 seconds with 45 second warmdown
-seeds=1337,2027,3141 stability read
-mean_full_val_bpb=1.9493757773
+seed=1337
+full_val_bpb=1.9499987725
 artifact_estimate_bytes~=14,916,000
 ```
 
@@ -93,7 +93,7 @@ Maintained 5090 runs are expected to keep:
 - `GRADIENT_CHECKPOINTING=0`
 - no `SPEC_MAX_TOKENS` / `DATA_MAX_TOKENS` cap
 - W&B project `pg-core-amp` for real ablations
-- seed `1337` unless the user explicitly asks for a stability report
+- seed `1337`; do not run seed replication as a normal challenge workflow
 
 Do not silently fall back to slower scan backends, approximate BPB, capped spec
 builds, or transformer-like token-token mixing on maintained competition paths.

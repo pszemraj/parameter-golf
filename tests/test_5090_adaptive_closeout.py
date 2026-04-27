@@ -309,8 +309,8 @@ def test_bptt_planner_preserves_k4_long_context_contract(tmp_path: Path) -> None
     assert "32" in command
 
 
-def test_finalist_stage_runs_only_missing_seeds(tmp_path: Path) -> None:
-    """Explicit stability checks may skip completed seeds and emit missing ones."""
+def test_finalist_stage_runs_only_missing_seed_audit_rows(tmp_path: Path) -> None:
+    """Explicit seed audits may skip completed seeds and emit missing ones."""
     label = "blocks0_d128_l5_i512"
     _write_summary(
         tmp_path,
@@ -327,7 +327,7 @@ def test_finalist_stage_runs_only_missing_seeds(tmp_path: Path) -> None:
     args = _args(tmp_path, "finalist")
     args.label = [label]
     args.finalist_run_version = "geom1_seq2048_bptt2_k6_final"
-    args.finalist_seeds = "1337 2027 3141"
+    args.finalist_seeds = "1337 2001 2002"
     args.finalist_trigram_top_k = 6
     args.finalist_seq_len = 2048
     args.finalist_batch_size = 32
@@ -340,8 +340,8 @@ def test_finalist_stage_runs_only_missing_seeds(tmp_path: Path) -> None:
     assert stage.status == "commands"
     assert len(stage.commands) == 2
     shells = "\n".join(command.shell for command in stage.commands)
-    assert "--seeds 2027" in shells
-    assert "--seeds 3141" in shells
+    assert "--seeds 2001" in shells
+    assert "--seeds 2002" in shells
     assert "--seeds 1337" not in shells
     assert "--trigram-top-k 6" in shells
     assert "--geometry-seq-len 2048" in shells
@@ -355,7 +355,7 @@ def test_finalist_stage_blocks_multiple_seeds_by_default(tmp_path: Path) -> None
     args = _args(tmp_path, "finalist")
     args.label = [label]
     args.finalist_run_version = "geom1_seq2048_bptt2_k6_final"
-    args.finalist_seeds = "1337 2027"
+    args.finalist_seeds = "1337 2001"
     args.finalist_trigram_top_k = 6
     args.finalist_seq_len = 2048
     args.finalist_batch_size = 32
@@ -437,7 +437,7 @@ def test_finalist_preflight_emits_preflight_only_command(tmp_path: Path) -> None
     args = _args(tmp_path, "finalist")
     args.label = [label]
     args.finalist_run_version = "geom1_seq2048_bptt2_k7_preflight"
-    args.finalist_seeds = "1337 2027"
+    args.finalist_seeds = "1337 2001"
     args.finalist_trigram_top_k = 7
     args.finalist_seq_len = 2048
     args.finalist_batch_size = 32
