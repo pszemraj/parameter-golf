@@ -41,6 +41,7 @@ from tools.analyze_5090_geometry_frontier import (  # noqa: E402
     screen_contract,
     speed_ratio,
 )
+from core_amplifier_lm.curve_audit import EvalCurvePoint, matched_curve_comparison  # noqa: E402
 
 
 CONFIRM_STEPS = 8192
@@ -54,6 +55,7 @@ BPTT_HOLD_STEPS = PROBE_HOLD_STEPS
 DEFAULT_BPTT_BATCH_SIZE = 128
 DEFAULT_BPTT_CHUNKS = 2
 DEFAULT_BPTT_IMPROVEMENT_BPB = 0.005
+DEFAULT_CONTEXT_CURVE_IMPROVEMENT_BPB = 0.010
 DEFAULT_LEARNING_RATE = 0.0035
 DEFAULT_BATCH_SIZE = 256
 DEFAULT_SEQ_LEN = 512
@@ -107,7 +109,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     ap.add_argument(
         "--stage",
-        choices=("confirmations", "bptt", "k4", "finalist"),
+        choices=("confirmations", "bptt", "k4", "finalist", "context-followup"),
         required=True,
     )
     ap.add_argument("--run-version", default="geom1")
@@ -201,6 +203,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Trainable payload byte estimate used by artifact preflight-only commands.",
+    )
+    ap.add_argument("--context-probe-run-version", default=None)
+    ap.add_argument("--context-reference-run-version", default=None)
+    ap.add_argument("--context-followup-run-version", default=None)
+    ap.add_argument(
+        "--matched-token-improvement-bpb",
+        type=float,
+        default=DEFAULT_CONTEXT_CURVE_IMPROVEMENT_BPB,
+        help=(
+            "Minimum matched-token eval BPB advantage before promoting a context-length follow-up."
+        ),
     )
     ap.add_argument("--seq-len", type=int, default=None)
     ap.add_argument("--val-steps", type=int, default=None)
@@ -1555,6 +1568,248 @@ def plan_finalist_stage(args: argparse.Namespace) -> StagePlan:
     )
 
 
+def context_probe_run_version(args: argparse.Namespace) -> str:
+    """Return the run-version for the completed context-length probe.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return str: Probe run-version.
+    """
+    return str(args.context_probe_run_version or args.run_version)
+
+
+def context_reference_run_version(args: argparse.Namespace) -> str:
+    """Return the run-version for the current finalist reference curve.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return str: Reference run-version.
+    """
+    return str(args.context_reference_run_version or args.finalist_run_version or args.run_version)
+
+
+def context_followup_run_version(args: argparse.Namespace) -> str:
+    """Return the run-version for a promoted context-length follow-up.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return str: Follow-up run-version.
+    """
+    return str(args.context_followup_run_version or f"{context_probe_run_version(args)}_k7_1b")
+
+
+def context_probe_contract(args: argparse.Namespace) -> ScreenContract:
+    """Return the fixed K6 seq4096 probe contract.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return ScreenContract: Probe contract.
+    """
+    return ScreenContract(
+        planned_steps=PROBE_STEPS,
+        effective_step_tokens=int(args.effective_step_tokens),
+        num_blocks=0,
+        trigram_top_k=6,
+        seq_len=4096,
+        batch_size=32,
+        bptt_chunks=1,
+        lr_hold_steps=PROBE_HOLD_STEPS,
+    )
+
+
+def context_reference_contract(args: argparse.Namespace) -> ScreenContract:
+    """Return the current K7 seq2048 finalist reference contract.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return ScreenContract: Reference contract.
+    """
+    return ScreenContract(
+        planned_steps=DECISION_STEPS,
+        effective_step_tokens=int(args.effective_step_tokens),
+        num_blocks=0,
+        trigram_top_k=7,
+        seq_len=2048,
+        batch_size=32,
+        bptt_chunks=2,
+        lr_hold_steps=DECISION_HOLD_STEPS,
+    )
+
+
+def context_followup_contract(args: argparse.Namespace) -> ScreenContract:
+    """Return the K7 seq4096 decision follow-up contract.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return ScreenContract: Follow-up contract.
+    """
+    return ScreenContract(
+        planned_steps=DECISION_STEPS,
+        effective_step_tokens=int(args.effective_step_tokens),
+        num_blocks=0,
+        trigram_top_k=7,
+        seq_len=4096,
+        batch_size=32,
+        bptt_chunks=1,
+        lr_hold_steps=DECISION_HOLD_STEPS,
+    )
+
+
+def _coverage_label(point: EvalCurvePoint) -> str:
+    """Return a compact coverage label for planner reasons.
+
+    :param EvalCurvePoint point: Eval curve point.
+    :return str: Coverage label.
+    """
+    return "full" if point.full_coverage else "sampled"
+
+
+def plan_context_followup_stage(args: argparse.Namespace) -> StagePlan:
+    """Plan a seq4096 K7 follow-up when matched-token curves justify it.
+
+    :param argparse.Namespace args: Parsed arguments.
+    :return StagePlan: Stage status and planned command.
+    """
+    labels = tuple(args.label or ("blocks0_d128_l5_i512",))
+    if len(labels) != 1:
+        return StagePlan("blocked", "context-followup requires exactly one --label", [])
+    geometry = parse_geometry(labels[0])
+    seed = str(args.seed)
+    repo_root = args.repo_root.resolve()
+    probe_contract = context_probe_contract(args)
+    reference_contract = context_reference_contract(args)
+    followup_contract = context_followup_contract(args)
+
+    probe = load_summary_row(
+        repo_root,
+        geometry,
+        run_version=context_probe_run_version(args),
+        seed=seed,
+        contract=probe_contract,
+    )
+    if not valid_finalist_row(
+        probe,
+        geometry=geometry,
+        contract=probe_contract,
+        full_val_final=True,
+    ):
+        return StagePlan(
+            "blocked",
+            f"missing valid completed context probe: {context_probe_run_version(args)}",
+            [],
+        )
+
+    reference = load_summary_row(
+        repo_root,
+        geometry,
+        run_version=context_reference_run_version(args),
+        seed=seed,
+        contract=reference_contract,
+    )
+    if not valid_finalist_row(
+        reference,
+        geometry=geometry,
+        contract=reference_contract,
+        full_val_final=True,
+    ):
+        return StagePlan(
+            "blocked",
+            f"missing valid finalist reference: {context_reference_run_version(args)}",
+            [],
+        )
+
+    target_tokens = as_int(probe.get("processed_tokens")) or (
+        probe_contract.planned_steps * probe_contract.effective_step_tokens
+    )
+    probe_run_dir = probe.get("run_dir")
+    reference_run_dir = reference.get("run_dir")
+    if not probe_run_dir or not reference_run_dir:
+        return StagePlan(
+            "blocked",
+            "matched-token curve audit requires run_dir in probe and reference summaries",
+            [],
+        )
+    comparison = matched_curve_comparison(
+        probe_run_dir=probe_run_dir,
+        reference_run_dir=reference_run_dir,
+        target_tokens=target_tokens,
+        max_token_delta=probe_contract.effective_step_tokens,
+    )
+    if comparison is None:
+        return StagePlan(
+            "blocked",
+            "matched-token curve audit requires metrics.jsonl eval points for probe and reference",
+            [],
+        )
+
+    probe_point = comparison.probe
+    reference_point = comparison.reference
+    improvement = comparison.improvement_bpb
+    reason = (
+        f"matched_tokens={target_tokens}; "
+        f"probe={context_probe_run_version(args)} step={probe_point.step} "
+        f"{_coverage_label(probe_point)} bpb={probe_point.val_bpb:.10f}; "
+        f"reference={context_reference_run_version(args)} step={reference_point.step} "
+        f"{_coverage_label(reference_point)} bpb={reference_point.val_bpb:.10f}; "
+        f"improvement={improvement:.6f}; "
+        f"required={float(args.matched_token_improvement_bpb):.6f}"
+    )
+
+    followup = load_summary_row(
+        repo_root,
+        geometry,
+        run_version=context_followup_run_version(args),
+        seed=seed,
+        contract=followup_contract,
+    )
+    if valid_finalist_row(
+        followup,
+        geometry=geometry,
+        contract=followup_contract,
+        full_val_final=True,
+    ):
+        return StagePlan(
+            "already_complete",
+            f"context follow-up already completed; {reason}",
+            [],
+        )
+
+    if improvement < float(args.matched_token_improvement_bpb):
+        return StagePlan("not_selected", f"context follow-up not selected; {reason}", [])
+
+    return StagePlan(
+        "commands",
+        f"context follow-up selected; {reason}",
+        [
+            PlannedCommand(
+                stage="context-followup",
+                label=geometry.label,
+                reason=reason,
+                command=geometry_command(
+                    geometry.label,
+                    run_version=context_followup_run_version(args),
+                    seed=seed,
+                    num_steps=followup_contract.planned_steps,
+                    hold_steps=int(followup_contract.lr_hold_steps or DECISION_HOLD_STEPS),
+                    trigram_top_k=followup_contract.trigram_top_k,
+                    full_val_final=True,
+                    val_every=1024,
+                    log_every=512,
+                    log_state_every=4096,
+                    save_every=4096,
+                    batch_size=followup_contract.batch_size,
+                    bptt_chunks=followup_contract.bptt_chunks,
+                    train_label="1b_seq4096_bptt1_k7",
+                    seq_len=followup_contract.seq_len,
+                    target_effective_step_tokens=followup_contract.effective_step_tokens,
+                    val_steps=args.val_steps,
+                    count_workers=args.count_workers,
+                    spec_max_tokens=args.spec_max_tokens,
+                    trigram_max_tokens=args.trigram_max_tokens,
+                    data_max_tokens=args.data_max_tokens,
+                    no_wandb=bool(args.no_wandb),
+                    smoke_test=bool(args.smoke_test),
+                    preflight_trainable_payload_bytes=args.preflight_trainable_payload_bytes,
+                ),
+            )
+        ],
+    )
+
+
 def plan_stage(args: argparse.Namespace) -> StagePlan:
     """Plan and classify the requested adaptive stage.
 
@@ -1569,6 +1824,8 @@ def plan_stage(args: argparse.Namespace) -> StagePlan:
         return plan_k4_stage(args)
     if args.stage == "finalist":
         return plan_finalist_stage(args)
+    if args.stage == "context-followup":
+        return plan_context_followup_stage(args)
     raise ValueError(f"unknown stage: {args.stage}")
 
 

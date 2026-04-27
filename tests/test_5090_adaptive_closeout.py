@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -22,6 +23,18 @@ from tools.plan_5090_adaptive_closeout import (
     plan_k4,
     plan_stage,
 )
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    """Write JSONL test rows.
+
+    :param Path path: Output path.
+    :param list[dict] rows: JSON-serializable rows.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
 
 
 def _write_summary(
@@ -49,7 +62,31 @@ def _write_summary(
     validation_source: str = "explicit_val_shard",
     lr_hold_steps: int | None = None,
 ) -> None:
-    """Write one summary TSV row for planner tests."""
+    """Write one summary TSV row for planner tests.
+
+    :param Path repo_root: Synthetic repository root.
+    :param str label: Geometry label.
+    :param str run_version: Run-version directory suffix.
+    :param str | None run_name: Optional run directory name.
+    :param str seed: Run seed.
+    :param str status: Summary status.
+    :param int steps: Planned and final step count.
+    :param float bpb: Last and best validation BPB.
+    :param int top_k: Trigram memory top-K.
+    :param int batch_size: Training batch size.
+    :param int seq_len: Training sequence length.
+    :param int bptt_chunks: BPTT chunk count.
+    :param int effective_step_tokens: Effective tokens per optimizer step.
+    :param bool full_coverage: Whether the last eval covered validation fully.
+    :param int | None last_eval_tokens: Optional last-eval token count.
+    :param int last_eval_denominator_tokens: Full validation denominator.
+    :param int exact_bpb_positive_target_count: Positive-byte exact-BPB targets.
+    :param int exact_bpb_zero_byte_target_count: Zero-byte exact-BPB targets.
+    :param int artifact_estimate_bytes: Estimated artifact bytes.
+    :param str artifact_status: Artifact budget status.
+    :param str validation_source: Validation source marker.
+    :param int | None lr_hold_steps: Optional LR hold steps.
+    """
     geometry_parts = label.split("_")
     core_dim = geometry_parts[1].removeprefix("d")
     layers = geometry_parts[2].removeprefix("l")
@@ -60,9 +97,12 @@ def _write_summary(
         / "5090_architecture"
         / f"{label}_trigram_seed{seed}_{run_version}"
     )
-    summary_dir.mkdir(parents=True)
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    resolved_run_name = run_name or label
+    run_dir = summary_dir / resolved_run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
     row = {
-        "run_name": run_name or label,
+        "run_name": resolved_run_name,
         "status": status,
         "seed": seed,
         "core_dim": core_dim,
@@ -96,6 +136,7 @@ def _write_summary(
         "artifact_estimate_bytes": str(artifact_estimate_bytes),
         "artifact_status": artifact_status,
         "validation_source": validation_source,
+        "run_dir": str(run_dir),
     }
     with (summary_dir / "summary.tsv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS, delimiter="\t")
@@ -103,7 +144,53 @@ def _write_summary(
         writer.writerow({field: row.get(field, "") for field in SUMMARY_FIELDS})
 
 
+def _write_eval_metrics(
+    repo_root: Path,
+    label: str,
+    run_version: str,
+    *,
+    run_name: str | None = None,
+    seed: str = "1337",
+    points: list[tuple[int, int, float, bool]] | None = None,
+) -> None:
+    """Write eval curve points for a synthetic adaptive run.
+
+    :param Path repo_root: Synthetic repository root.
+    :param str label: Geometry label.
+    :param str run_version: Run-version directory suffix.
+    :param str | None run_name: Run directory name.
+    :param str seed: Synthetic seed.
+    :param list[tuple[int, int, float, bool]] | None points: Eval points as
+        ``(step, processed_tokens, bpb, full_coverage)`` tuples.
+    """
+    run_name = run_name or label
+    run_dir = (
+        repo_root
+        / "experiments"
+        / "5090_architecture"
+        / f"{label}_trigram_seed{seed}_{run_version}"
+        / run_name
+    )
+    rows = [
+        {
+            "kind": "eval",
+            "step": step,
+            "processed_tokens": processed_tokens,
+            "val_bpb": bpb,
+            "val_loss": bpb * 1.7,
+            "eval_full_coverage": full_coverage,
+            "eval_tokens": 62_021_845 if full_coverage else 524_288,
+        }
+        for step, processed_tokens, bpb, full_coverage in (points or [])
+    ]
+    _write_jsonl(run_dir / "metrics.jsonl", rows)
+
+
 def _write_benchmark(path: Path) -> None:
+    """Write a small synthetic benchmark file.
+
+    :param Path path: Output JSON path.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
@@ -117,7 +204,13 @@ def _write_benchmark(path: Path) -> None:
     )
 
 
-def _args(tmp_path: Path, stage: str):
+def _args(tmp_path: Path, stage: str) -> argparse.Namespace:
+    """Return parsed planner args for a synthetic test repo.
+
+    :param Path tmp_path: Synthetic repository root.
+    :param str stage: Planner stage.
+    :return argparse.Namespace: Parsed arguments.
+    """
     benchmark = tmp_path / "bench.json"
     _write_benchmark(benchmark)
     return parse_args(
@@ -368,6 +461,137 @@ def test_finalist_preflight_emits_preflight_only_command(tmp_path: Path) -> None
     assert "1267367" in command
     assert "--seeds" in command
     assert "1337" in command
+
+
+def test_context_followup_uses_matched_token_curve_lead(tmp_path: Path) -> None:
+    """Seq4096 probes should be promoted when their same-token curve leads."""
+    label = "blocks0_d128_l5_i512"
+    token_budget = 4096 * 131072
+    _write_summary(
+        tmp_path,
+        label,
+        "geom1_seq4096_k6_probe",
+        run_name="probe",
+        steps=4096,
+        bpb=2.002,
+        top_k=6,
+        batch_size=32,
+        seq_len=4096,
+        bptt_chunks=1,
+        full_coverage=True,
+        lr_hold_steps=3500,
+    )
+    _write_eval_metrics(
+        tmp_path,
+        label,
+        "geom1_seq4096_k6_probe",
+        run_name="probe",
+        points=[(4095, token_budget, 2.002, True)],
+    )
+    _write_summary(
+        tmp_path,
+        label,
+        "geom1_seq2048_bptt2_k7",
+        run_name="reference",
+        steps=8192,
+        bpb=1.95,
+        top_k=7,
+        batch_size=32,
+        seq_len=2048,
+        bptt_chunks=2,
+        full_coverage=True,
+        lr_hold_steps=7000,
+    )
+    _write_eval_metrics(
+        tmp_path,
+        label,
+        "geom1_seq2048_bptt2_k7",
+        run_name="reference",
+        points=[
+            (4096, token_budget + 131072, 2.0195, False),
+            (8191, 8192 * 131072, 1.95, True),
+        ],
+    )
+    args = _args(tmp_path, "context-followup")
+    args.label = [label]
+    args.context_probe_run_version = "geom1_seq4096_k6_probe"
+    args.context_reference_run_version = "geom1_seq2048_bptt2_k7"
+    args.context_followup_run_version = "geom1_seq4096_bptt1_k7_1b"
+    args.matched_token_improvement_bpb = 0.010
+
+    stage = plan_stage(args)
+
+    assert stage.status == "commands"
+    assert "matched_tokens=536870912" in stage.reason
+    assert "improvement=0.017500" in stage.reason
+    command = stage.commands[0].command
+    assert "--run-version" in command
+    assert "geom1_seq4096_bptt1_k7_1b" in command
+    assert "--trigram-top-k" in command
+    assert "7" in command
+    assert "--geometry-seq-len" in command
+    assert "4096" in command
+    assert "--num-steps" in command
+    assert "8192" in command
+
+
+def test_context_followup_stays_unselected_without_curve_lead(tmp_path: Path) -> None:
+    """Seq4096 follow-up should not run when same-token BPB does not clear the gate."""
+    label = "blocks0_d128_l5_i512"
+    token_budget = 4096 * 131072
+    _write_summary(
+        tmp_path,
+        label,
+        "geom1_seq4096_k6_probe",
+        run_name="probe",
+        steps=4096,
+        bpb=2.02,
+        top_k=6,
+        batch_size=32,
+        seq_len=4096,
+        bptt_chunks=1,
+        full_coverage=True,
+        lr_hold_steps=3500,
+    )
+    _write_eval_metrics(
+        tmp_path,
+        label,
+        "geom1_seq4096_k6_probe",
+        run_name="probe",
+        points=[(4095, token_budget, 2.02, True)],
+    )
+    _write_summary(
+        tmp_path,
+        label,
+        "geom1_seq2048_bptt2_k7",
+        run_name="reference",
+        steps=8192,
+        bpb=1.95,
+        top_k=7,
+        batch_size=32,
+        seq_len=2048,
+        bptt_chunks=2,
+        full_coverage=True,
+        lr_hold_steps=7000,
+    )
+    _write_eval_metrics(
+        tmp_path,
+        label,
+        "geom1_seq2048_bptt2_k7",
+        run_name="reference",
+        points=[(4096, token_budget, 2.0195, False)],
+    )
+    args = _args(tmp_path, "context-followup")
+    args.label = [label]
+    args.context_probe_run_version = "geom1_seq4096_k6_probe"
+    args.context_reference_run_version = "geom1_seq2048_bptt2_k7"
+    args.context_followup_run_version = "geom1_seq4096_bptt1_k7_1b"
+    args.matched_token_improvement_bpb = 0.010
+
+    stage = plan_stage(args)
+
+    assert stage.status == "not_selected"
+    assert not stage.commands
 
 
 def test_finalist_stage_requires_explicit_contract(tmp_path: Path) -> None:
