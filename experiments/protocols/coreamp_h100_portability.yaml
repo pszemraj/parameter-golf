@@ -1,0 +1,86 @@
+suite: coreamp_h100_portability
+
+defaults:
+  storage: journal://./runs/phasesweep/coreamp_h100_portability.journal
+  workdir: ./runs/phasesweep
+  trial_command: "python tools/run_coreamp_phasesweep_trial.py --trial-dir {trial_dir} {overrides}"
+  override_format: argparse
+  env:
+    PYTHONUNBUFFERED: "1"
+  timeout_seconds_per_run: 14400
+
+studies:
+  - name: k7_preflight
+    metric:
+      name: artifact_ratio
+      goal: minimize
+      extractor: { type: json, path: result.json, key: metric }
+    phases:
+      - name: preflight
+        comment: >
+          Fresh-host H100 K7 shared-spec build and artifact preflight. This
+          prepares the frozen statistical memory but does not train.
+        n_trials: 1
+        sampler: { type: random, seed: 1337 }
+        timeout_seconds_per_trial: 7200
+        fixed_overrides:
+          mode: preflight
+          label: blocks0_d128_l5_i512
+          run-version: h100_seq2048_bptt2_k7_preflight
+          seed: 1337
+          train-label: preflight_seq2048_bptt2_k7_h100
+          trigram-top-k: 7
+          seq-len: 2048
+          batch-size: 32
+          bptt-chunks: 2
+          steps: 8192
+          hold-steps: 7000
+          full-val-final: true
+          preflight-trainable-payload-bytes: 1267367
+          artifact-warn-max-bytes: 15800000
+          count-workers: 4
+          rebuild-shared: true
+        gates:
+          - { type: json_equals, path: result.json, key: completed, value: true }
+          - { type: json_equals, path: result.json, key: artifact_under_limit, value: true }
+          - { type: artifact_size, source: json, path: result.json, key: artifact_estimate_bytes, max_bytes: 16000000 }
+
+  - name: k7_seed1337
+    depends_on: [k7_preflight]
+    metric:
+      name: bpb
+      goal: minimize
+      extractor: { type: json, path: result.json, key: metric }
+    phases:
+      - name: train
+        comment: >
+          Single-H100 K7 portability check for the confirmed local finalist.
+          This is not a seed-replication phase.
+        n_trials: 1
+        sampler: { type: random, seed: 1337 }
+        timeout_seconds_per_trial: 7200
+        fixed_overrides:
+          mode: train
+          label: blocks0_d128_l5_i512
+          run-version: h100_seq2048_bptt2_k7
+          seed: 1337
+          train-label: 1b_seq2048_bptt2_k7_h100
+          trigram-top-k: 7
+          seq-len: 2048
+          batch-size: 32
+          bptt-chunks: 2
+          steps: 8192
+          hold-steps: 7000
+          full-val-final: true
+          required-scan-backend: assoc_accel
+          preflight-trainable-payload-bytes: 1267367
+          count-workers: 4
+          wandb: true
+          wandb-project: pg-core-amp
+        gates:
+          - { type: json_equals, path: result.json, key: completed, value: true }
+          - { type: json_equals, path: result.json, key: exact_val_bpb, value: true }
+          - { type: json_equals, path: result.json, key: last_eval_full_coverage, value: true }
+          - { type: json_equals, path: result.json, key: validation_source, value: explicit_val_shard }
+          - { type: json_equals, path: result.json, key: scan_backend, value: assoc_accel }
+          - { type: artifact_size, source: json, path: result.json, key: artifact_estimate_bytes, max_bytes: 16000000 }

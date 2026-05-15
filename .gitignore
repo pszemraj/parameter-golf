@@ -9,6 +9,7 @@ data/docs_selected.jsonl
 .mypy_cache/
 .venv
 logs/
+runs/
 
 # Local Core/Amplifier experiment artifacts. Keep committed notes/reports, ignore run payloads.
 experiments/**/_shared_spec/

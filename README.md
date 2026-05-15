@@ -18,6 +18,12 @@ does not preserve the upstream transformer baseline, MLX baseline, or historical
   gates, and follow-up probes
 - `tools/plan_5090_adaptive_closeout.py`: reads summaries and emits bounded
   next-step commands
+- `tools/run_coreamp_phasesweep_trial.py`: phasesweep trial adapter for
+  closeout/preflight runs
+- `experiments/protocols/coreamp_closeout_5090.yaml`: local 5090 closeout
+  suite
+- `experiments/protocols/coreamp_h100_portability.yaml`: fresh-host H100
+  portability suite
 
 Current planning docs:
 
@@ -81,6 +87,15 @@ bash scripts/run_5090_adaptive_closeout.sh \
   --no-run-benchmark \
   --stop-after k4 \
   --count-workers 1
+```
+
+phasesweep closeout configs are run from an activated Python environment:
+
+```bash
+python -m pip install "phasesweep[wandb] @ git+https://github.com/pszemraj/phasesweep.git"
+phasesweep validate experiments/protocols/coreamp_closeout_5090.yaml
+phasesweep run experiments/protocols/coreamp_closeout_5090.yaml --dry-run
+phasesweep run experiments/protocols/coreamp_closeout_5090.yaml
 ```
 
 ## Guardrails

@@ -1,0 +1,122 @@
+suite: coreamp_closeout_5090
+
+defaults:
+  storage: journal://./runs/phasesweep/coreamp_closeout_5090.journal
+  workdir: ./runs/phasesweep
+  trial_command: "python tools/run_coreamp_phasesweep_trial.py --trial-dir {trial_dir} {overrides}"
+  override_format: argparse
+  env:
+    PYTHONUNBUFFERED: "1"
+    TORCH_BLAS_PREFER_CUBLASLT: "1"
+  timeout_seconds_per_run: 14400
+
+studies:
+  - name: baseline_k7_existing
+    metric:
+      name: bpb
+      goal: minimize
+      extractor: { type: json, path: result.json, key: metric }
+    phases:
+      - name: read
+        comment: >
+          Read the completed local K7 seq2048 BPTT2 seed-1337 finalist as the
+          phasesweep baseline. This phase does not train.
+        n_trials: 1
+        sampler: { type: random, seed: 1337 }
+        timeout_seconds_per_trial: 120
+        fixed_overrides:
+          mode: existing
+          label: blocks0_d128_l5_i512
+          run-version: geom1_seq2048_bptt2_k7
+          seed: 1337
+          train-label: 1b_seq2048_bptt2_k7
+          trigram-top-k: 7
+          seq-len: 2048
+          batch-size: 32
+          bptt-chunks: 2
+          steps: 8192
+          hold-steps: 7000
+          full-val-final: true
+          required-scan-backend: assoc_accel
+        gates:
+          - { type: json_equals, path: result.json, key: completed, value: true }
+          - { type: json_equals, path: result.json, key: exact_val_bpb, value: true }
+          - { type: json_equals, path: result.json, key: last_eval_full_coverage, value: true }
+          - { type: json_equals, path: result.json, key: validation_source, value: explicit_val_shard }
+          - { type: json_equals, path: result.json, key: scan_backend, value: assoc_accel }
+          - { type: artifact_size, source: json, path: result.json, key: artifact_estimate_bytes, max_bytes: 16000000 }
+
+  - name: k7_seq4096_bptt2
+    depends_on: [baseline_k7_existing]
+    metric:
+      name: bpb
+      goal: minimize
+      extractor: { type: json, path: result.json, key: metric }
+    promotion:
+      min_delta_vs: baseline_k7_existing
+      min_delta: 0.003
+      requires_gates: true
+      on_fail: continue_baseline
+    phases:
+      - name: train
+        comment: >
+          Test the remaining context-length hole: K7 seq4096 with BPTT2 and
+          batch 16, preserving the 131072-token effective step budget.
+        n_trials: 1
+        sampler: { type: random, seed: 1337 }
+        timeout_seconds_per_trial: 7200
+        fixed_overrides:
+          mode: train
+          label: blocks0_d128_l5_i512
+          run-version: geom1_seq4096_bptt2_k7_1b
+          seed: 1337
+          train-label: 1b_seq4096_bptt2_k7
+          trigram-top-k: 7
+          seq-len: 4096
+          batch-size: 16
+          bptt-chunks: 2
+          steps: 8192
+          hold-steps: 7000
+          full-val-final: true
+          required-scan-backend: assoc_accel
+          preflight-trainable-payload-bytes: 1267367
+          count-workers: 4
+          wandb: true
+          wandb-project: pg-core-amp
+        gates:
+          - { type: json_equals, path: result.json, key: completed, value: true }
+          - { type: json_equals, path: result.json, key: exact_val_bpb, value: true }
+          - { type: json_equals, path: result.json, key: last_eval_full_coverage, value: true }
+          - { type: json_equals, path: result.json, key: validation_source, value: explicit_val_shard }
+          - { type: json_equals, path: result.json, key: scan_backend, value: assoc_accel }
+          - { type: artifact_size, source: json, path: result.json, key: artifact_estimate_bytes, max_bytes: 16000000 }
+
+  - name: k8_preflight
+    depends_on: [k7_seq4096_bptt2]
+    metric:
+      name: artifact_ratio
+      goal: minimize
+      extractor: { type: json, path: result.json, key: metric }
+    phases:
+      - name: preflight
+        comment: >
+          Build or reuse the K8 frozen spec and write artifact evidence only.
+          This phase never trains K8.
+        n_trials: 1
+        sampler: { type: random, seed: 1337 }
+        timeout_seconds_per_trial: 7200
+        fixed_overrides:
+          mode: preflight
+          label: blocks0_d128_l5_i512
+          run-version: geom1_seq2048_bptt2_k8_preflight
+          seed: 1337
+          trigram-top-k: 8
+          seq-len: 2048
+          batch-size: 32
+          bptt-chunks: 2
+          steps: 8192
+          hold-steps: 7000
+          full-val-final: true
+          preflight-trainable-payload-bytes: 1267367
+          artifact-warn-max-bytes: 15800000
+          count-workers: 4

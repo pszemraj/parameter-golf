@@ -129,8 +129,25 @@ conda run -s --name train python tools/plan_5090_adaptive_closeout.py \
   --emit markdown
 ```
 
-The next evidence step is H100 portability for the K7 `seq2048` BPTT2 finalist,
-not further local context-length search.
+The next local closeout path is phasesweep-managed and single-seed:
+
+```bash
+python -m pip install "phasesweep[wandb] @ git+https://github.com/pszemraj/phasesweep.git"
+phasesweep validate experiments/protocols/coreamp_closeout_5090.yaml
+phasesweep run experiments/protocols/coreamp_closeout_5090.yaml --dry-run
+phasesweep run experiments/protocols/coreamp_closeout_5090.yaml
+```
+
+That suite first reads the existing K7 `seq2048` BPTT2 row as baseline, then
+runs one K7 `seq4096` BPTT2 follow-up at the same effective token budget
+(`batch_size=16`, `bptt_chunks=2`), and finally performs K8 preflight only. It
+does not run seed replication. Promote the `seq4096` BPTT2 follow-up only if it
+beats the existing K7 `seq2048` baseline by at least `0.003` BPB while passing
+the exact/full-validation/artifact gates.
+
+After the phasesweep closeout either promotes or rejects that follow-up, the
+next evidence step is H100 portability for the winning K7 contract, not broad
+architecture churn.
 
 The root `train_gpt.py` entrypoint now defaults to this K7 finalist for fresh
 builds. It is the timed final-training path, with `MAX_WALLCLOCK_SECONDS=570`
@@ -233,6 +250,16 @@ bash scripts/run_5090_adaptive_closeout.sh \
   --start-at k7-preflight \
   --stop-after k7-preflight \
   --count-workers 1
+```
+
+The phasesweep H100 portability suite is the preferred orchestration path on a
+fresh H100 host after environment and data setup:
+
+```bash
+python -m pip install "phasesweep[wandb] @ git+https://github.com/pszemraj/phasesweep.git"
+phasesweep validate experiments/protocols/coreamp_h100_portability.yaml
+phasesweep run experiments/protocols/coreamp_h100_portability.yaml --dry-run
+phasesweep run experiments/protocols/coreamp_h100_portability.yaml
 ```
 
 Build the full K7 shared spec and artifact preflight:
