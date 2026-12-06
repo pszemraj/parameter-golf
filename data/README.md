@@ -25,7 +25,7 @@ Serious 5090 runs expect:
 1 validation shard
 19,473,201,340 train tokens
 62,021,846 validation tokens
-dataset directory size ~= 85 GiB
+raw shard size ~= 36.4 GiB
 ```
 
 Check the local layout before long spec or trigram-memory builds:
@@ -38,7 +38,9 @@ conda run -s --name train python tools/check_dataset_shards.py \
 ```
 
 Validation shards are used only for evaluation, not for frozen statistics or
-trigram-memory counts.
+trigram-memory counts. The trainer can build an additional `.mmap_cache/` from
+these shards; see [local storage](../docs/local_storage.md) for the cleanup and
+archive layout.
 
 ## Downloading Published Data
 
